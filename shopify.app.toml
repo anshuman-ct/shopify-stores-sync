@@ -1,0 +1,55 @@
+# Learn more about configuring your app at https://shopify.dev/docs/apps/tools/cli/configuration
+
+client_id = "7fcb63352cdaf6f1ed1d603d00165fa6"
+name = "Knowledge Base sync"
+application_url = "https://example.com"
+embedded = true
+
+[access_scopes]
+# Learn more at https://shopify.dev/docs/apps/tools/cli/configuration#access_scopes
+scopes = "read_metaobjects,write_metaobjects,read_metaobject_definitions,read_products,read_content,read_online_store_navigation,read_discounts"
+optional_scopes = [ ]
+use_legacy_install_flow = false
+
+[webhooks]
+api_version = "2026-10"
+
+  [[webhooks.subscriptions]]
+  uri = "/webhooks/app/uninstalled"
+  topics = [ "app/uninstalled" ]
+
+  [[webhooks.subscriptions]]
+  uri = "/webhooks/app/scopes_update"
+  topics = [ "app/scopes_update" ]
+
+# Disabled: the Events test sent every store's changes to a public webhook.site inbox,
+# and the sync design is diff + approval, not event-driven writes. Kept for reference.
+# [events]
+# api_version = "2026-10"
+#
+# [[events.subscription]]
+# handle = "knowledge-base-source-update"
+# topic = "Metaobject"
+# actions = ["update"]
+# triggers = ["metaobject(type: 'shopify--knowledge-base-fact').field(key: 'source').value"]
+# uri = "https://webhook.site/<your-inbox-id>"
+#
+# query = """
+# query metaobject_source_update($metaobjectId: ID!, $fieldKey: String!) {
+#   metaobject(id: $metaobjectId) {
+#     id
+#     handle
+#     field(key: $fieldKey) {
+#       key
+#       value
+#     }
+#   }
+# }
+# """
+
+
+[auth]
+redirect_urls = [ ]
+
+[build]
+automatically_update_urls_on_dev = true

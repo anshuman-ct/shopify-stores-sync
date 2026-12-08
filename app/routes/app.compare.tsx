@@ -1,0 +1,428 @@
+import { useEffect, useRef, useState } from "react";
+import type { ActionFunctionArgs, HeadersFunction, LoaderFunctionArgs } from "react-router";
+import { useFetcher, useLoaderData, useNavigation, useSearchParams } from "react-router";
+import { boundary } from "@shopify/shopify-app-react-router/server";
+import { authenticate } from "../shopify.server";
+import {
+  METAFIELD_OWNER_SCOPES,
+  fetchDefinitions,
+  fetchEntries,
+  hasScope,
+  listStores,
+} from "../lib/stores.server";
+import { definitionEntries } from "../lib/definitions";
+import { RESOURCES, fetchResource } from "../lib/resources.server";
+import { diffEntries, type Entry, type EntryDiff, type StoreDiff } from "../lib/metaobject-diff";
+import { buildItem, renderPlan, type ChangeItem, type ChangeSet } from "../lib/changeset";
+import { APPLY_SUPPORTED } from "../lib/apply.server";
+import { openPullRequest } from "../lib/github.server";
+
+// "Pull request" view: what would change in the "to" store (main) if the "from"
+// store (develop) were merged into it. Ticked records can be raised as a GitHub PR;
+// merging it applies them to the "to" store (see app/cli/sync.ts and .github/workflows).
+// Query params: ?from=<store>&to=<store>&scope=<all | definitions | metaobjects | metaobject:<type> | resource id>
+
+const MATCH_FIELD = "external_id"; // used when a type has it; otherwise entries match on handle
+
+type TypeResult = { id: string; type: string; matchedOn: string; diff: StoreDiff; notCompared: string | null };
+
+const EMPTY_DIFF: StoreDiff = { added: [], removed: [], modified: [], unchanged: 0, warnings: [] };
+
+/** One section of the page; a failure (e.g. a scope not yet granted on a store) stays inside it. */
+async function section(
+  id: string,
+  type: string,
+  matchedOn: string,
+  run: () => Promise<StoreDiff>,
+): Promise<TypeResult> {
+  try {
+    return { id, type, matchedOn, diff: await run(), notCompared: null };
+  } catch (e) {
+    return { id, type, matchedOn, diff: EMPTY_DIFF, notCompared: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+type Defs = Awaited<ReturnType<typeof fetchDefinitions>>;
+const fieldKeys = (defs: Defs) => new Map(defs.metaobjects.map((d) => [d.type, d.fieldDefinitions.map((f) => f.key)]));
+/** external_id when either store's definition has it, else handle. Same rule for the diff and the PR. */
+const keyFieldFor = (from: Map<string, string[]>, to: Map<string, string[]>, type: string) =>
+  [...(from.get(type) ?? []), ...(to.get(type) ?? [])].includes(MATCH_FIELD) ? MATCH_FIELD : undefined;
+
+/** Stores (of the two) that haven't granted `scope`. Comparing then would show fake differences. */
+async function storesMissing(scope: string | null, stores: string[]) {
+  if (!scope) return [];
+  const missing = await Promise.all(stores.map(async (s) => ((await hasScope(s, scope)) ? null : s)));
+  return missing.filter((s): s is string => s !== null);
+}
+
+export const loader = async ({ request }: LoaderFunctionArgs) => {
+  await authenticate.admin(request);
+  const params = new URL(request.url).searchParams;
+  const from = params.get("from") ?? "";
+  const to = params.get("to") ?? "";
+  const scope = params.get("scope") || "all";
+  const resources = RESOURCES.map(({ id, label }) => ({ id, label }));
+  const base = {
+    from,
+    to,
+    scope,
+    resources,
+    stores: [] as string[],
+    types: [] as string[],
+    results: [] as TypeResult[],
+    applicable: [] as string[],
+  };
+
+  try {
+    const stores = listStores();
+    if (!from || !to) return { ...base, stores, error: null };
+    if (!stores.includes(from) || !stores.includes(to)) {
+      return { ...base, stores, error: "Pick stores from the list." };
+    }
+    if (from === to) return { ...base, stores, error: "Pick two different stores." };
+
+    // Only compare metafield definitions both stores are allowed to see.
+    const ownerTypes: string[] = [];
+    const skipped = new Map<string, string[]>(); // "<store> hasn't granted <scope>" → owner types
+    for (const [owner, ownerScope] of Object.entries(METAFIELD_OWNER_SCOPES)) {
+      const missing = await storesMissing(ownerScope, [from, to]);
+      if (!missing.length) ownerTypes.push(owner);
+      else {
+        const reason = `${missing.join(" and ")} hasn't granted ${ownerScope}`;
+        skipped.set(reason, [...(skipped.get(reason) ?? []), owner]);
+      }
+    }
+    const skippedNotes = [...skipped].map(
+      ([reason, owners]) => `Metafield definitions for ${owners.join(", ")} not compared: ${reason}`,
+    );
+
+    const [fromDefs, toDefs] = await Promise.all([fetchDefinitions(from, ownerTypes), fetchDefinitions(to, ownerTypes)]);
+    const fromTypes = fieldKeys(fromDefs);
+    const toTypes = fieldKeys(toDefs);
+    const types = [...new Set([...fromTypes.keys(), ...toTypes.keys()])].sort();
+    const all = scope === "all";
+    const metaobjectTypes =
+      all || scope === "metaobjects" ? types : types.filter((t) => scope === `metaobject:${t}`);
+
+    const results = await Promise.all([
+      // Schema first, like migrations at the top of a PR.
+      ...(all || scope === "definitions"
+        ? [
+            section("definitions", "Definitions", "metaobject type / metafield owner + namespace.key", async () => {
+              const diff = diffEntries(
+                definitionEntries(toDefs.metaobjects, toDefs.metafields),
+                definitionEntries(fromDefs.metaobjects, fromDefs.metafields),
+              );
+              return { ...diff, warnings: [...skippedNotes, ...diff.warnings] };
+            }),
+          ]
+        : []),
+      ...metaobjectTypes.map((t) => {
+        const keyField = keyFieldFor(fromTypes, toTypes, t);
+        return section(`metaobject:${t}`, `Metaobjects · ${t}`, keyField ?? "handle", async () => {
+          // A type missing from one store means all its entries are added/removed there.
+          const [head, baseEntries] = await Promise.all([
+            fromTypes.has(t) ? fetchEntries(from, t, keyField) : [],
+            toTypes.has(t) ? fetchEntries(to, t, keyField) : [],
+          ]);
+          return diffEntries(baseEntries, head);
+        });
+      }),
+      ...RESOURCES.filter((r) => all || scope === r.id).map((r) =>
+        section(r.id, r.label, r.matchedOn, async () => {
+          const missing = await storesMissing(r.scope, [from, to]);
+          if (missing.length) throw new Error(`${missing.join(" and ")} hasn't granted ${r.scope} yet`);
+          const [head, baseEntries] = await Promise.all([fetchResource(from, r), fetchResource(to, r)]);
+          return diffEntries(baseEntries, head);
+        }),
+      ),
+    ]);
+    const applicable = results.filter((r) => APPLY_SUPPORTED(r.id)).map((r) => r.id);
+    return { ...base, stores, types, results, applicable, error: null };
+  } catch (e) {
+    return { ...base, error: e instanceof Error ? e.message : String(e) };
+  }
+};
+
+const shortName = (shop: string) => shop.replace(/\.myshopify\.com$/, "");
+
+/** "Raise PR": re-reads both stores (never trusts the browser's copy), builds the change set, opens the PR. */
+export const action = async ({ request }: ActionFunctionArgs) => {
+  await authenticate.admin(request);
+  const form = await request.formData();
+  const from = String(form.get("from") ?? "");
+  const to = String(form.get("to") ?? "");
+  try {
+    const stores = listStores();
+    if (!stores.includes(from) || !stores.includes(to) || from === to) {
+      throw new Error("Pick two different stores from the list.");
+    }
+    const picks = JSON.parse(String(form.get("items") ?? "[]")) as { section: string; key: string }[];
+    if (!Array.isArray(picks) || !picks.length) throw new Error("Tick at least one record.");
+
+    const [fromDefs, toDefs] = await Promise.all([fetchDefinitions(from, []), fetchDefinitions(to, [])]);
+    const fromTypes = fieldKeys(fromDefs);
+    const toTypes = fieldKeys(toDefs);
+    const items: ChangeItem[] = [];
+    const skipped: ChangeSet["skipped"] = [];
+
+    for (const sectionId of new Set(picks.map((p) => String(p.section)))) {
+      const keys = picks.filter((p) => p.section === sectionId).map((p) => String(p.key));
+      const type = sectionId.slice("metaobject:".length);
+      if (!APPLY_SUPPORTED(sectionId) || !fromTypes.has(type)) {
+        keys.forEach((key) => skipped.push({ section: sectionId, key, reason: "applying this isn't supported yet" }));
+        continue;
+      }
+      const keyField = keyFieldFor(fromTypes, toTypes, type);
+      const [head, base] = await Promise.all([
+        fetchEntries(from, type, keyField),
+        toTypes.has(type) ? fetchEntries(to, type, keyField) : ([] as Entry[]),
+      ]);
+      const byKey = (entries: Entry[]) => new Map(entries.map((e) => [e.key, e]));
+      const [heads, bases] = [byKey(head), byKey(base)];
+      for (const key of keys) {
+        const item = buildItem(sectionId, `Metaobjects · ${type}`, keyField ?? "handle", bases.get(key), heads.get(key));
+        if (typeof item === "string") skipped.push({ section: sectionId, key, reason: item });
+        else items.push(item);
+      }
+    }
+    if (!items.length) throw new Error(`Nothing to promote: ${skipped.map((s) => `${s.key} (${s.reason})`).join(", ")}`);
+
+    const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 13);
+    const id = `${stamp}-${shortName(from)}-to-${shortName(to)}-${crypto.randomUUID().slice(0, 6)}`;
+    const changeSet: ChangeSet = { version: 1, id, createdAt: new Date().toISOString(), from, to, items, skipped };
+    const url = await openPullRequest({
+      branch: `sync/${id}`,
+      path: `changes/${id}.json`,
+      content: `${JSON.stringify(changeSet, null, 2)}\n`,
+      title: `Promote ${items.length} record(s): ${shortName(from)} → ${shortName(to)}`,
+      body: renderPlan(changeSet),
+    });
+    return { url, error: null };
+  } catch (e) {
+    return { url: null, error: e instanceof Error ? e.message : String(e) };
+  }
+};
+
+const LINE_STYLE = {
+  "-": { background: "#ffebe9", color: "#82071e" },
+  "+": { background: "#dafbe1", color: "#116329" },
+};
+
+/** null: can't go in a PR (the reason is shown instead of a checkbox). */
+type Pick = { checked: boolean; toggle: () => void } | { reason: string };
+
+function EntryBlock({ status, entry, pick }: { status: "A" | "M" | "D"; entry: EntryDiff; pick: Pick }) {
+  return (
+    <s-box padding="base" borderWidth="base" borderRadius="base">
+      <s-stack direction="inline" gap="base">
+        <s-heading>
+          {`${status}  ${entry.key}${entry.handle !== entry.key ? `  (${entry.handle})` : ""}`}
+        </s-heading>
+        {"reason" in pick ? (
+          <s-text color="subdued">{pick.reason}</s-text>
+        ) : (
+          // React 18 doesn't wire onChange on web components; the click bubbles to this span,
+          // so our state toggles together with the box.
+          // eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions
+          <span onClick={pick.toggle}>
+            <s-checkbox label="Include in PR" {...(pick.checked ? { checked: true } : {})} />
+          </span>
+        )}
+      </s-stack>
+      <pre style={{ margin: 0, whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: 13 }}>
+        {entry.changes.flatMap(({ field, before, after }) =>
+          (
+            [
+              ["-", before],
+              ["+", after],
+            ] as const
+          )
+            .filter(([, value]) => value !== null)
+            .map(([sign, value]) => (
+              <div key={`${field}${sign}`} style={LINE_STYLE[sign]}>
+                {`${sign} ${field}: ${value}`}
+              </div>
+            )),
+        )}
+      </pre>
+    </s-box>
+  );
+}
+
+function TypeSection({ result, pickFor }: { result: TypeResult; pickFor: (status: "A" | "M" | "D", key: string) => Pick }) {
+  const { diff } = result;
+  if (result.notCompared !== null) {
+    return (
+      <s-section heading={result.type}>
+        <s-banner tone="warning">Not compared: {result.notCompared}</s-banner>
+      </s-section>
+    );
+  }
+  return (
+    <s-section heading={`${result.type} (matched on ${result.matchedOn})`}>
+      <s-stack direction="block" gap="base">
+        <s-paragraph>
+          {/* Counts are records (one block each), not lines: one added record has a line per field. */}
+          Records: {diff.modified.length} changed · {diff.added.length} added · {diff.removed.length} removed ·{" "}
+          {diff.unchanged} unchanged · {diff.modified.concat(diff.added, diff.removed).reduce((n, e) => n + e.changes.length, 0)}{" "}
+          field(s) differ
+        </s-paragraph>
+        {diff.warnings.map((w) => (
+          <s-banner key={w} tone="warning">
+            {w}
+          </s-banner>
+        ))}
+        {diff.modified.map((e) => (
+          <EntryBlock key={e.key} status="M" entry={e} pick={pickFor("M", e.key)} />
+        ))}
+        {diff.added.map((e) => (
+          <EntryBlock key={e.key} status="A" entry={e} pick={pickFor("A", e.key)} />
+        ))}
+        {diff.removed.map((e) => (
+          <EntryBlock key={e.key} status="D" entry={e} pick={pickFor("D", e.key)} />
+        ))}
+      </s-stack>
+    </s-section>
+  );
+}
+
+const hasChanges = ({ diff }: TypeResult) => diff.added.length + diff.removed.length + diff.modified.length > 0;
+const isShown = (r: TypeResult) => hasChanges(r) || r.diff.warnings.length > 0 || r.notCompared !== null;
+
+type Picker = HTMLElementTagNameMap["s-select"];
+
+export default function Compare() {
+  const data = useLoaderData<typeof loader>();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const navigation = useNavigation();
+  const fetcher = useFetcher<typeof action>();
+
+  // Ticked records, as "<section id>\n<record key>"; cleared on every new compare.
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  useEffect(() => setPicked(new Set()), [searchParams]);
+  const pickFor = (sectionId: string) => (status: "A" | "M" | "D", key: string): Pick => {
+    if (status === "D") return { reason: "Deletes are never applied" };
+    if (!data.applicable.includes(sectionId)) return { reason: "Applying this isn't supported yet" };
+    const id = `${sectionId}\n${key}`;
+    return {
+      checked: picked.has(id),
+      toggle: () =>
+        setPicked((prev) => {
+          const next = new Set(prev);
+          if (!next.delete(id)) next.add(id);
+          return next;
+        }),
+    };
+  };
+  const raisePr = () =>
+    fetcher.submit(
+      {
+        from: data.from,
+        to: data.to,
+        items: JSON.stringify([...picked].map((p) => ({ section: p.split("\n")[0], key: p.split("\n")[1] }))),
+      },
+      { method: "POST" },
+    );
+  const fromRef = useRef<Picker>(null);
+  const toRef = useRef<Picker>(null);
+  const scopeRef = useRef<Picker>(null);
+
+  // Read the pickers on click: React 18 doesn't wire onChange on web components.
+  const compare = () =>
+    setSearchParams({
+      from: fromRef.current?.value ?? "",
+      to: toRef.current?.value ?? "",
+      scope: scopeRef.current?.value || "all",
+    });
+
+  const changed = data.results.filter(hasChanges).length;
+  const notCompared = data.results.filter((r) => r.notCompared !== null).length;
+  const summary = [
+    changed ? `${changed} section(s) with differences` : "No differences",
+    ...(notCompared ? [`${notCompared} not compared (missing access, see below)`] : []),
+  ].join(" · ");
+
+  return (
+    <s-page heading="Compare stores">
+      <s-section heading="What would change in the “to” store if “from” were merged into it">
+        <s-stack direction="block" gap="base">
+          <s-stack direction="inline" gap="base">
+            <s-select ref={fromRef} label="From (changes)" value={data.from}>
+              <s-option value="">Choose a store</s-option>
+              {data.stores.map((s) => (
+                <s-option key={s} value={s}>
+                  {s}
+                </s-option>
+              ))}
+            </s-select>
+            <s-select ref={toRef} label="To (receives changes)" value={data.to}>
+              <s-option value="">Choose a store</s-option>
+              {data.stores.map((s) => (
+                <s-option key={s} value={s}>
+                  {s}
+                </s-option>
+              ))}
+            </s-select>
+            <s-select ref={scopeRef} label="What to compare" value={data.scope}>
+              <s-option value="all">Everything</s-option>
+              <s-option value="definitions">Definitions</s-option>
+              <s-option value="metaobjects">Metaobjects (all types)</s-option>
+              {data.types.map((t) => (
+                <s-option key={t} value={`metaobject:${t}`}>
+                  {`Metaobjects · ${t}`}
+                </s-option>
+              ))}
+              {data.resources.map((r) => (
+                <s-option key={r.id} value={r.id}>
+                  {r.label}
+                </s-option>
+              ))}
+            </s-select>
+          </s-stack>
+          <s-button
+            variant="primary"
+            onClick={compare}
+            {...(navigation.state === "loading" ? { loading: true } : {})}
+          >
+            Compare
+          </s-button>
+          {data.error !== null && <s-banner tone="critical">{data.error}</s-banner>}
+          {data.results.length > 0 && (
+            <s-paragraph>{summary}</s-paragraph>
+          )}
+          {data.results.length > 0 && (
+            <s-stack direction="inline" gap="base">
+              <s-button
+                onClick={raisePr}
+                {...(picked.size ? {} : { disabled: true })}
+                {...(fetcher.state !== "idle" ? { loading: true } : {})}
+              >
+                {`Raise PR with ${picked.size} record(s)`}
+              </s-button>
+              <s-text color="subdued">Merging the PR applies the ticked records to {data.to}.</s-text>
+            </s-stack>
+          )}
+          {fetcher.data?.error && <s-banner tone="critical">{fetcher.data.error}</s-banner>}
+          {fetcher.data?.url && (
+            <s-banner tone="success">
+              PR raised:{" "}
+              <s-link href={fetcher.data.url} target="_blank">
+                {fetcher.data.url}
+              </s-link>
+            </s-banner>
+          )}
+        </s-stack>
+      </s-section>
+
+      {/* Keyed by the compare so checkboxes start unticked after each compare. */}
+      <s-stack key={searchParams.toString()} direction="block" gap="base">
+        {data.results.filter(isShown).map((r) => (
+          <TypeSection key={r.id} result={r} pickFor={pickFor(r.id)} />
+        ))}
+      </s-stack>
+    </s-page>
+  );
+}
+
+export const headers: HeadersFunction = (headersArgs) => boundary.headers(headersArgs);
