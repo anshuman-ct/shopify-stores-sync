@@ -1,0 +1,112 @@
+{
+  "version": 1,
+  "id": "20261208T1059-bmc-dev-poc-to-bmc-stage-poc-9d302b",
+  "createdAt": "2026-12-08T10:59:45.402Z",
+  "from": "bmc-dev-poc.myshopify.com",
+  "to": "bmc-stage-poc.myshopify.com",
+  "items": [
+    {
+      "section": "metaobject:shopify--knowledge-base-fact",
+      "label": "Metaobjects · shopify--knowledge-base-fact",
+      "key": "delivery_countries",
+      "status": "modified",
+      "matchedOn": "external_id",
+      "changes": [
+        {
+          "field": "source",
+          "before": "admin",
+          "after": "manual"
+        }
+      ],
+      "before": {
+        "key": "delivery_countries",
+        "handle": "delivery_countries",
+        "fields": {
+          "external_id": "delivery_countries",
+          "published": "true",
+          "category": "shipping_info",
+          "source": "admin",
+          "title": "Delivery countries",
+          "value_string": null,
+          "value_string_list": null,
+          "value_boolean": null,
+          "value_number": null,
+          "value_reference": "shopify://shop/shipping-countries",
+          "references": null,
+          "suggested_value_string": null,
+          "suggested_value_string_list": null,
+          "suggested_value_boolean": null,
+          "suggested_value_number": null,
+          "suggested_value_reference": null,
+          "suggested_references": null,
+          "suggestion_state": null
+        },
+        "fieldTypes": {
+          "external_id": "id",
+          "published": "boolean",
+          "category": "single_line_text_field",
+          "source": "single_line_text_field",
+          "title": "single_line_text_field",
+          "value_string": "multi_line_text_field",
+          "value_string_list": "list.single_line_text_field",
+          "value_boolean": "boolean",
+          "value_number": "number_decimal",
+          "value_reference": "single_line_text_field",
+          "references": "list.single_line_text_field",
+          "suggested_value_string": "multi_line_text_field",
+          "suggested_value_string_list": "list.single_line_text_field",
+          "suggested_value_boolean": "boolean",
+          "suggested_value_number": "number_decimal",
+          "suggested_value_reference": "single_line_text_field",
+          "suggested_references": "list.single_line_text_field",
+          "suggestion_state": "single_line_text_field"
+        }
+      },
+      "after": {
+        "key": "delivery_countries",
+        "handle": "delivery_countries",
+        "fields": {
+          "external_id": "delivery_countries",
+          "published": "true",
+          "category": "shipping_info",
+          "source": "manual",
+          "title": "Delivery countries",
+          "value_string": null,
+          "value_string_list": null,
+          "value_boolean": null,
+          "value_number": null,
+          "value_reference": "shopify://shop/shipping-countries",
+          "references": null,
+          "suggested_value_string": null,
+          "suggested_value_string_list": null,
+          "suggested_value_boolean": null,
+          "suggested_value_number": null,
+          "suggested_value_reference": null,
+          "suggested_references": null,
+          "suggestion_state": null
+        },
+        "fieldTypes": {
+          "external_id": "id",
+          "published": "boolean",
+          "category": "single_line_text_field",
+          "source": "single_line_text_field",
+          "title": "single_line_text_field",
+          "value_string": "multi_line_text_field",
+          "value_string_list": "list.single_line_text_field",
+          "value_boolean": "boolean",
+          "value_number": "number_decimal",
+          "value_reference": "single_line_text_field",
+          "references": "list.single_line_text_field",
+          "suggested_value_string": "multi_line_text_field",
+          "suggested_value_string_list": "list.single_line_text_field",
+          "suggested_value_boolean": "boolean",
+          "suggested_value_number": "number_decimal",
+          "suggested_value_reference": "single_line_text_field",
+          "suggested_references": "list.single_line_text_field",
+          "suggestion_state": "single_line_text_field"
+        }
+      }
+    }
+  ],
+  "skipped": []
+}
