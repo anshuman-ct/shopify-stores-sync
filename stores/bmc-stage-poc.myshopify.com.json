@@ -1,0 +1,227 @@
+{
+  "blogs": {
+    "news": {
+      "fields": {
+        "commentPolicy": "CLOSED",
+        "handle": "news",
+        "metafields": null,
+        "templateSuffix": null,
+        "title": "News"
+      },
+      "handle": "news",
+      "matchedOn": "handle"
+    }
+  },
+  "definitions": {
+    "metafield definition · PRODUCT · test_data.binding_mount": {
+      "fields": {
+        "access.admin": "PUBLIC_READ_WRITE",
+        "access.customerAccount": "NONE",
+        "access.storefront": "NONE",
+        "capability.adminFilterable": "false",
+        "capability.smartCollectionCondition": "false",
+        "capability.uniqueValues": "false",
+        "description": "The type of binding mount used on the snowboard",
+        "name": "Snowboard binding mount",
+        "pinned": "true",
+        "type": "single_line_text_field"
+      },
+      "handle": "metafield definition · PRODUCT · test_data.binding_mount",
+      "matchedOn": "metaobject type / metafield owner + namespace.key"
+    },
+    "metafield definition · PRODUCT · test_data.snowboard_length": {
+      "fields": {
+        "access.admin": "PUBLIC_READ_WRITE",
+        "access.customerAccount": "NONE",
+        "access.storefront": "NONE",
+        "capability.adminFilterable": "false",
+        "capability.smartCollectionCondition": "false",
+        "capability.uniqueValues": "false",
+        "description": "The length of the snowboard",
+        "name": "Snowboard length",
+        "pinned": "true",
+        "type": "dimension"
+      },
+      "handle": "metafield definition · PRODUCT · test_data.snowboard_length",
+      "matchedOn": "metaobject type / metafield owner + namespace.key"
+    },
+    "metafield definition · SHOP · test_data.alpine_sports": {
+      "fields": {
+        "access.admin": "PUBLIC_READ_WRITE",
+        "access.customerAccount": "NONE",
+        "access.storefront": "NONE",
+        "capability.adminFilterable": "false",
+        "capability.smartCollectionCondition": "false",
+        "capability.uniqueValues": "false",
+        "description": "The set of alpine sports that this sport shop specializes in",
+        "name": "Alpine sport types",
+        "pinned": "true",
+        "type": "list.single_line_text_field"
+      },
+      "handle": "metafield definition · SHOP · test_data.alpine_sports",
+      "matchedOn": "metaobject type / metafield owner + namespace.key"
+    },
+    "metaobject definition · shopify--knowledge-base-fact": {
+      "fields": {
+        "access.admin": "PUBLIC_READ_WRITE",
+        "access.storefront": "NONE",
+        "capability.onlineStore": "false",
+        "capability.publishable": "false",
+        "capability.renderable": "false",
+        "capability.translatable": "false",
+        "description": "Knowledge base facts inferred and suggested for a shop.",
+        "displayNameKey": "title",
+        "field.category.description": null,
+        "field.category.name": "Category",
+        "field.category.required": "false",
+        "field.category.type": "single_line_text_field",
+        "field.category.validation.choices": "[\"basic_info\",\"brand_info\",\"second_hand_info\",\"business_info\",\"shipping_info\",\"payment_info\",\"customer_service_info\",\"gift_services_info\",\"return_warranty_info\",\"company_policies_info\",\"business_dna\"]",
+        "field.external_id.description": null,
+        "field.external_id.name": "External ID",
+        "field.external_id.required": "false",
+        "field.external_id.type": "id",
+        "field.published.description": null,
+        "field.published.name": "Published",
+        "field.published.required": "true",
+        "field.published.type": "boolean",
+        "field.references.description": null,
+        "field.references.name": "References",
+        "field.references.required": "false",
+        "field.references.type": "list.single_line_text_field",
+        "field.source.description": null,
+        "field.source.name": "Source",
+        "field.source.required": "false",
+        "field.source.type": "single_line_text_field",
+        "field.source.validation.choices": "[\"storefront\",\"manual\",\"admin\"]",
+        "field.suggested_references.description": null,
+        "field.suggested_references.name": "Suggested References",
+        "field.suggested_references.required": "false",
+        "field.suggested_references.type": "list.single_line_text_field",
+        "field.suggested_value_boolean.description": null,
+        "field.suggested_value_boolean.name": "Suggested Value Boolean",
+        "field.suggested_value_boolean.required": "false",
+        "field.suggested_value_boolean.type": "boolean",
+        "field.suggested_value_number.description": null,
+        "field.suggested_value_number.name": "Suggested Value Number",
+        "field.suggested_value_number.required": "false",
+        "field.suggested_value_number.type": "number_decimal",
+        "field.suggested_value_reference.description": null,
+        "field.suggested_value_reference.name": "Suggested Value Reference",
+        "field.suggested_value_reference.required": "false",
+        "field.suggested_value_reference.type": "single_line_text_field",
+        "field.suggested_value_string.description": null,
+        "field.suggested_value_string.name": "Suggested Value String",
+        "field.suggested_value_string.required": "false",
+        "field.suggested_value_string.type": "multi_line_text_field",
+        "field.suggested_value_string_list.description": null,
+        "field.suggested_value_string_list.name": "Suggested Value String List",
+        "field.suggested_value_string_list.required": "false",
+        "field.suggested_value_string_list.type": "list.single_line_text_field",
+        "field.suggestion_state.description": null,
+        "field.suggestion_state.name": "Suggestion State",
+        "field.suggestion_state.required": "false",
+        "field.suggestion_state.type": "single_line_text_field",
+        "field.title.description": null,
+        "field.title.name": "Title",
+        "field.title.required": "true",
+        "field.title.type": "single_line_text_field",
+        "field.value_boolean.description": null,
+        "field.value_boolean.name": "Value Boolean",
+        "field.value_boolean.required": "false",
+        "field.value_boolean.type": "boolean",
+        "field.value_number.description": null,
+        "field.value_number.name": "Value Number",
+        "field.value_number.required": "false",
+        "field.value_number.type": "number_decimal",
+        "field.value_reference.description": null,
+        "field.value_reference.name": "Value Reference",
+        "field.value_reference.required": "false",
+        "field.value_reference.type": "single_line_text_field",
+        "field.value_string.description": null,
+        "field.value_string.name": "Value String",
+        "field.value_string.required": "false",
+        "field.value_string.type": "multi_line_text_field",
+        "field.value_string_list.description": null,
+        "field.value_string_list.name": "Value String List",
+        "field.value_string_list.required": "false",
+        "field.value_string_list.type": "list.single_line_text_field",
+        "fieldOrder": "[\"external_id\",\"published\",\"category\",\"source\",\"title\",\"value_string\",\"value_string_list\",\"value_boolean\",\"value_number\",\"value_reference\",\"references\",\"suggested_value_string\",\"suggested_value_string_list\",\"suggested_value_boolean\",\"suggested_value_number\",\"suggested_value_reference\",\"suggested_references\",\"suggestion_state\"]",
+        "name": "Knowledge Base Facts"
+      },
+      "handle": "metaobject definition · shopify--knowledge-base-fact",
+      "matchedOn": "metaobject type / metafield owner + namespace.key"
+    }
+  },
+  "metaobject:shopify--knowledge-base-fact": {
+    "delivery_countries": {
+      "fieldTypes": {
+        "category": "single_line_text_field",
+        "external_id": "id",
+        "published": "boolean",
+        "references": "list.single_line_text_field",
+        "source": "single_line_text_field",
+        "suggested_references": "list.single_line_text_field",
+        "suggested_value_boolean": "boolean",
+        "suggested_value_number": "number_decimal",
+        "suggested_value_reference": "single_line_text_field",
+        "suggested_value_string": "multi_line_text_field",
+        "suggested_value_string_list": "list.single_line_text_field",
+        "suggestion_state": "single_line_text_field",
+        "title": "single_line_text_field",
+        "value_boolean": "boolean",
+        "value_number": "number_decimal",
+        "value_reference": "single_line_text_field",
+        "value_string": "multi_line_text_field",
+        "value_string_list": "list.single_line_text_field"
+      },
+      "fields": {
+        "category": "shipping_info",
+        "external_id": "delivery_countries",
+        "published": "true",
+        "references": null,
+        "source": "admin",
+        "suggested_references": null,
+        "suggested_value_boolean": null,
+        "suggested_value_number": null,
+        "suggested_value_reference": null,
+        "suggested_value_string": null,
+        "suggested_value_string_list": null,
+        "suggestion_state": null,
+        "title": "Delivery countries",
+        "value_boolean": null,
+        "value_number": null,
+        "value_reference": "shopify://shop/shipping-countries",
+        "value_string": null,
+        "value_string_list": null
+      },
+      "handle": "delivery_countries",
+      "matchedOn": "external_id"
+    }
+  },
+  "pages": {
+    "contact": {
+      "fields": {
+        "body": "",
+        "handle": "contact",
+        "isPublished": "true",
+        "metafields": null,
+        "templateSuffix": "contact",
+        "title": "Contact"
+      },
+      "handle": "contact",
+      "matchedOn": "handle"
+    },
+    "data-sharing-opt-out": {
+      "fields": {
+        "body": "<link rel=\"stylesheet\" type=\"text/css\" href=\"file:data-sale-opt-out.css\">\n<meta charset=\"utf-8\"> <p>As described in our Privacy Policy, we collect personal information from your interactions with us and our website, including through cookies and similar technologies. We may also share this personal information with third parties, including advertising partners. We do this in order to show you ads on other websites that are more relevant to your interests and for other reasons outlined in our privacy policy.</p> <p>Sharing of personal information for targeted advertising based on your interaction on different websites may be considered &quot;sales&quot;, &quot;sharing&quot;, or &quot;targeted advertising&quot; under certain U.S. state privacy laws. Depending on where you live, you may have the right to opt out of these activities. If you would like to exercise this opt-out right, please follow the instructions below.</p> <p>If you visit our website with the Global Privacy Control opt-out preference signal enabled, depending on where you are, we will treat this as a request to opt-out of activity that may be considered a “sale” or “sharing” of personal information or other uses that may be considered targeted advertising for the device and browser you used to visit our website.</p>\n<div id=\"pc--optOutFormContainer\" data-not-applicable='To opt out of the &quot;sale&quot; or &quot;sharing&quot; of your personal information collected using cookies and other device-based identifiers as described above, you must be browsing from one of the applicable US states referred to above.' data-description='If you would like to opt out of activity that may be considered a &quot;sale&quot; or &quot;share,&quot; or &quot;targeted advertising&quot;, please submit your email.' data-email-label='Email' data-success='Opted-out successfully' data-error='A problem occurred, try submitting your email again' data-form-description='By clicking “opt out“, the browser on this device will be opted out of sharing personal data. If you select the checkbox and enter an email, the related customer account will also be opted out.' data-form-email-label='Email' data-form-opt-out-account-label=\"Don&#39;t share data from my account (optional)\" data-form-button-text='Opt out' data-form-opted-out='The browser on this device is opted out' data-form-success='You have successfully opted out' data-form-error='A problem occurred, please try again' ></div>\n<script src=\"file:data-sale-opt-out.js\" defer></script> <script src=\"https://js.hcaptcha.com/1/api.js?onload=optOutOnLoad\" defer></script>",
+        "handle": "data-sharing-opt-out",
+        "isPublished": "true",
+        "metafields": null,
+        "templateSuffix": null,
+        "title": "Your Privacy Choices"
+      },
+      "handle": "data-sharing-opt-out",
+      "matchedOn": "handle"
+    }
+  }
+}
