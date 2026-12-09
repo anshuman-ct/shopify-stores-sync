@@ -236,6 +236,22 @@ const SHOP_METAFIELDS = `#graphql
 
 const byHandle = (n: Node) => n.handle;
 
+/**
+ * Adds each level's item order as `itemOrder` (the keys flatten gives the items, e.g. "Shop#2"),
+ * since flatten pairs list items by title and loses their order. Reordering a menu then shows
+ * as a diff, and apply can rebuild the menu in the right order.
+ */
+export function withItemOrder(node: Node): Node {
+  if (!Array.isArray(node.items) || !node.items.length) return node;
+  const seen = new Map<string, number>();
+  const itemOrder = node.items.map((i: Node) => {
+    const n = (seen.get(i.title) ?? 0) + 1;
+    seen.set(i.title, n);
+    return n > 1 ? `${i.title}#${n}` : i.title;
+  });
+  return { ...node, itemOrder, items: node.items.map(withItemOrder) };
+}
+
 export const RESOURCES: Resource[] = [
   { id: "products", label: "Products", matchedOn: "handle", scope: "read_products", query: PRODUCTS, root: "products", key: byHandle },
   { id: "collections", label: "Collections", matchedOn: "handle", scope: "read_products", query: COLLECTIONS, root: "collections", key: byHandle },
@@ -250,7 +266,16 @@ export const RESOURCES: Resource[] = [
     root: "articles",
     key: (n) => `${n.blog?.handle}/${n.handle}`,
   },
-  { id: "menus", label: "Menus", matchedOn: "handle", scope: "read_online_store_navigation", query: MENUS, root: "menus", key: byHandle },
+  {
+    id: "menus",
+    label: "Menus",
+    matchedOn: "handle",
+    scope: "read_online_store_navigation",
+    query: MENUS,
+    root: "menus",
+    key: byHandle,
+    unwrap: withItemOrder,
+  },
   { id: "redirects", label: "URL redirects", matchedOn: "path", scope: "read_content", query: REDIRECTS, root: "urlRedirects", key: (n) => n.path },
   {
     id: "discounts",

@@ -113,18 +113,23 @@ type Writer = {
   load: (shop: string, item: ChangeItem) => Promise<Entry[]>;
   /** Writes the item (in a dry run, only checks it can); returns what it writes. Throws to refuse. */
   write: (shop: string, item: ChangeItem, current: Entry | undefined, dryRun: boolean) => Promise<string>;
+  /** Fields Shopify computes (e.g. a smart collection's products): left out of the before/after checks. */
+  derived?: (field: string, item: ChangeItem) => boolean;
 };
 
 async function applyItem(shop: string, item: ChangeItem, dryRun: boolean, writer: Writer): Promise<ItemResult> {
   const find = async () => (await writer.load(shop, item)).find((e) => e.key === item.key);
+  const own = (e: Entry): Entry =>
+    writer.derived ? { ...e, fields: Object.fromEntries(Object.entries(e.fields).filter(([k]) => !writer.derived!(k, item))) } : e;
+  const same = (a: Entry, b: Entry) => sameFields(own(a), own(b));
 
   const current = await find();
   // Snapshot PRs, and promotions applied earlier, land here: nothing to write.
-  if (current && sameFields(current, item.after)) return { item, outcome: "in sync", detail: `${shop} already matches` };
+  if (current && same(current, item.after)) return { item, outcome: "in sync", detail: `${shop} already matches` };
   if (item.status === "added" && current) return { item, outcome: "skipped", detail: `already exists in ${shop}` };
   if (item.status === "modified") {
     if (!current) return { item, outcome: "skipped", detail: `was deleted in ${shop} after the PR was raised` };
-    if (!sameFields(current, item.before!)) {
+    if (!same(current, item.before!)) {
       return { item, outcome: "skipped", detail: `changed in ${shop} after the PR was raised; raise a new PR` };
     }
   }
@@ -138,7 +143,7 @@ async function applyItem(shop: string, item: ChangeItem, dryRun: boolean, writer
   if (dryRun) return { item, outcome: "would apply", detail: `would write ${wrote}` };
 
   const written = await find();
-  return written && sameFields(written, item.after)
+  return written && same(written, item.after)
     ? { item, outcome: "applied", detail: `wrote ${wrote}` }
     : { item, outcome: "failed", detail: `written, but ${shop} still differs from the PR; check it in admin` };
 }
@@ -263,6 +268,189 @@ const articleWriter = contentWriter("article", (shop, key) => resolveLabel(shop,
 });
 
 const redirectWriter = contentWriter("urlRedirect", redirectId, async (shop, f) => ({ path: f.path, target: html(shop, f.target) }));
+
+// ---- Shop metafields ----
+
+const shopMetafieldWriter: Writer = {
+  load: (shop, item) => loadSection(shop, item.section),
+  async write(shop, item, _current, dryRun) {
+    const metafields = await metafieldInputs(shop, item);
+    const { s } = await gql<{ s: { id: string } }>(shop, `{ s: shop { id } }`, {});
+    if (!dryRun) {
+      for (let i = 0; i < metafields.length; i += 25) {
+        // metafieldsSet takes at most 25 at a time
+        await mutate(shop, `mutation($m: [MetafieldsSetInput!]!) { r: metafieldsSet(metafields: $m) { userErrors { field message } } }`, {
+          m: metafields.slice(i, i + 25).map((m) => ({ ...m, ownerId: s.id })),
+        });
+      }
+    }
+    return changedFields(item).join(", ");
+  },
+};
+
+// ---- Menus ----
+
+/** Target store's ID for what a menu item links to, worked out from its type and URL. */
+async function menuTarget(shop: string, type: string, url: string | null): Promise<{ resourceId?: string; url?: string }> {
+  const path = (url ?? "").replace(/^https?:\/\/[^/]+/, "").split(/[?#]/)[0];
+  const parts = path.split("/").filter(Boolean).map(decodeURIComponent);
+  const label: Record<string, string | undefined> = {
+    COLLECTION: parts[0] === "collections" ? `Collection:${parts[1]}` : undefined,
+    PRODUCT: parts[0] === "products" ? `Product:${parts[1]}` : undefined,
+    PAGE: parts[0] === "pages" ? `Page:${parts[1]}` : undefined,
+    BLOG: parts[0] === "blogs" ? `Blog:${parts[1]}` : undefined,
+    ARTICLE: parts[0] === "blogs" ? `Article:${parts[1]}/${parts[2]}` : undefined,
+  };
+  if (type in label) {
+    if (!label[type]) throw new Error(`menu link ${url} doesn't look like a ${type.toLowerCase()} link`);
+    return { resourceId: await resolveLabel(shop, label[type]!) };
+  }
+  if (type === "SHOP_POLICY") {
+    const d = await gql<{ s: { shopPolicies: { id: string; url: string }[] } }>(shop, `{ s: shop { shopPolicies { id url } } }`, {});
+    const id = d.s.shopPolicies.find((p) => p.url.endsWith(path))?.id;
+    if (!id) throw new Error(`policy ${path} doesn't exist in ${shop}`);
+    return { resourceId: id };
+  }
+  if (type === "CUSTOMER_ACCOUNT_PAGE") {
+    // Links look like https://shopify.com/{store}/account/<handle>; the page IDs differ per store.
+    const handle = parts.at(-1);
+    const d = await gql<{ p: { nodes: { id: string; handle: string }[] } }>(shop, `{ p: customerAccountPages(first: 50) { nodes { id handle } } }`, {});
+    const id = d.p.nodes.find((n) => n.handle === handle)?.id;
+    if (!id) throw new Error(`customer account page ${handle} doesn't exist in ${shop}`);
+    return { resourceId: id };
+  }
+  // shortcut: metaobject menu links need the metaobject's type from its URL; link them in admin for now.
+  if (type === "METAOBJECT") throw new Error("menu links to metaobjects can't be applied yet");
+  return { url: url === null ? undefined : forStore(shop, url) }; // FRONTPAGE, CATALOG, COLLECTIONS, SEARCH, HTTP
+}
+
+/** The menu's item tree, rebuilt from its flattened fields in the recorded order. */
+async function menuItemInputs(shop: string, f: Fields, prefix = ""): Promise<Record<string, unknown>[]> {
+  const order = f[`${prefix}itemOrder`];
+  if (!order) {
+    // Without the order, rebuilding would drop or shuffle items: refuse instead.
+    if (Object.keys(f).some((k) => k.startsWith(`${prefix}items[`) && f[k] !== null)) {
+      throw new Error("the snapshot has no item order for this menu; take a new snapshot and raise the PR again");
+    }
+    return [];
+  }
+  return Promise.all(
+    (JSON.parse(order) as string[]).map(async (k) => {
+      const p = `${prefix}items[${k}].`;
+      const type = f[`${p}type`]!;
+      return {
+        title: f[`${p}title`],
+        type,
+        ...(await menuTarget(shop, type, f[`${p}url`])),
+        tags: f[`${p}tags`] ? JSON.parse(f[`${p}tags`]!) : [],
+        items: await menuItemInputs(shop, f, p),
+      };
+    }),
+  );
+}
+
+const menuWriter: Writer = {
+  load: (shop, item) => loadSection(shop, item.section),
+  async write(shop, item, current, dryRun) {
+    const f = item.after.fields;
+    const items = await menuItemInputs(shop, f);
+    const id = current
+      ? (await gql<{ m: { nodes: { id: string; handle: string }[] } }>(shop, `query($q: String!) { m: menus(first: 10, query: $q) { nodes { id handle } } }`, { q: `handle:${item.key}` })).m.nodes.find((n) => n.handle === item.key)?.id
+      : undefined;
+    if (current && !id) throw new Error(`menu ${item.key} doesn't exist in ${shop}`);
+    if (!dryRun) {
+      // The whole item tree is sent, so items removed in the source are removed here too (they're part of the menu, not records).
+      await (id
+        ? mutate(shop, `mutation($id: ID!, $title: String!, $handle: String!, $items: [MenuItemUpdateInput!]!) { r: menuUpdate(id: $id, title: $title, handle: $handle, items: $items) { userErrors { field message } } }`, { id, title: f.title, handle: f.handle, items })
+        : mutate(shop, `mutation($title: String!, $handle: String!, $items: [MenuItemCreateInput!]!) { r: menuCreate(title: $title, handle: $handle, items: $items) { userErrors { field message } } }`, { title: f.title, handle: f.handle, items }));
+    }
+    return changedFields(item).join(", ");
+  },
+};
+
+// ---- Collections ----
+
+const isSmart = (f: Fields) => f["ruleSet.appliedDisjunctively"] != null;
+const productHandles = (f: Fields) => Object.keys(f).filter((k) => /^products\[.+\]\.handle$/.test(k) && f[k]).map((k) => f[k]!);
+const COLLECTION_PRODUCT_CAP = 200; // products(first: 200) in the compare query
+
+async function waitForJob(shop: string, id: string) {
+  for (let i = 0; i < 20; i++) {
+    const d = await gql<{ j: { done: boolean } | null }>(shop, `query($id: ID!) { j: job(id: $id) { done } }`, { id });
+    if (!d.j || d.j.done) return;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+}
+
+// shortcut: uses the deprecated rule-set model (CollectionInput, collectionAddProducts/RemoveProducts), matching the
+// ruleSet the compare reads; collections with several sources need the new `sources` model, which this can't express.
+// Move both read and write to `sources` before the 2026-07 API version is retired.
+const collectionWriter: Writer = {
+  load: (shop, item) => loadSection(shop, item.section),
+  // A smart collection's products follow its rules and each store's own catalogue.
+  derived: (field, item) => isSmart(item.after.fields) && field.startsWith("products["),
+  async write(shop, item, current, dryRun) {
+    const f = item.after.fields;
+    const smart = isSmart(f);
+    // shortcut: collection images are CDN files (file:<name>); applying them needs read_files to find the file in the target.
+    if (changedFields(item).some((k) => k.startsWith("image."))) throw new Error("collection images can't be applied yet");
+    if (current && isSmart(current.fields) !== smart) throw new Error("Shopify can't turn a manual collection into a smart one or back; recreate it");
+
+    const rules = Object.keys(f)
+      .map((k) => /^ruleSet\.rules\[(\d+)\]\.column$/.exec(k)?.[1])
+      .filter((i): i is string => i !== undefined)
+      .sort((a, b) => Number(a) - Number(b))
+      .map((i) => ({ column: f[`ruleSet.rules[${i}].column`]!, relation: f[`ruleSet.rules[${i}].relation`]!, condition: f[`ruleSet.rules[${i}].condition`] ?? "" }));
+    // shortcut: metafield rules point at a metafield definition ID the snapshot doesn't hold; set them in admin.
+    if (rules.some((r) => r.column.includes("METAFIELD"))) throw new Error("smart-collection rules on metafields can't be applied yet");
+
+    const input = {
+      title: f.title,
+      handle: f.handle,
+      descriptionHtml: html(shop, f.descriptionHtml),
+      sortOrder: f.sortOrder ?? undefined,
+      templateSuffix: f.templateSuffix,
+      seo: { title: f["seo.title"], description: f["seo.description"] },
+      metafields: await metafieldInputs(shop, item),
+      ...(smart ? { ruleSet: { appliedDisjunctively: f["ruleSet.appliedDisjunctively"] === "true", rules } } : {}),
+    };
+
+    const wanted = smart ? [] : productHandles(f);
+    const had = smart || !current ? [] : productHandles(current.fields);
+    // shortcut: membership is compared on the first 200 products only; bigger manual collections need a paginated read.
+    if (wanted.length >= COLLECTION_PRODUCT_CAP || had.length >= COLLECTION_PRODUCT_CAP) {
+      throw new Error(`manual collections with ${COLLECTION_PRODUCT_CAP}+ products can't be applied yet`);
+    }
+    const ids = async (handles: string[]) => Promise.all(handles.map((h) => resolveLabel(shop, `Product:${h}`)));
+    const add = await ids(wanted.filter((h) => !had.includes(h)));
+    const remove = await ids(had.filter((h) => !wanted.includes(h)));
+    const id = current ? await resolveLabel(shop, `Collection:${item.key}`) : null;
+
+    if (!dryRun) {
+      if (!id) {
+        await mutate(shop, `mutation($input: CollectionInput!) { r: collectionCreate(input: $input) { userErrors { field message } } }`, { input: { ...input, products: add } });
+      } else {
+        await mutate(shop, `mutation($input: CollectionInput!) { r: collectionUpdate(input: $input) { userErrors { field message } } }`, { input: { ...input, id } });
+        if (add.length) {
+          await mutate(shop, `mutation($id: ID!, $p: [ID!]!) { r: collectionAddProducts(id: $id, productIds: $p) { userErrors { field message } } }`, { id, p: add });
+        }
+        if (remove.length) {
+          // Takes products out of the collection; the products themselves are untouched.
+          const d = await gql<{ r: { job: { id: string } | null; userErrors: { field?: string[]; message: string }[] } }>(
+            shop,
+            `mutation($id: ID!, $p: [ID!]!) { r: collectionRemoveProducts(id: $id, productIds: $p) { job { id } userErrors { field message } } }`,
+            { id, p: remove },
+          );
+          if (d.r.userErrors.length) throw new Error(d.r.userErrors.map((e) => e.message).join("; "));
+          if (d.r.job) await waitForJob(shop, d.r.job.id);
+        }
+      }
+    }
+    // shortcut: publishing to sales channels isn't in the snapshot; a new collection starts unpublished.
+    const written = changedFields(item).filter((k) => !(smart && k.startsWith("products["))).join(", ");
+    return id ? written : `${written} (created unpublished; publish it in admin)`;
+  },
+};
 
 // ---- Metaobject and metafield definitions ----
 
@@ -403,13 +591,17 @@ const definitionWriter: Writer = {
     item.key.startsWith(MO_DEF) ? writeMetaobjectDefinition(shop, item, current, dryRun) : writeMetafieldDefinition(shop, item, current, dryRun),
 };
 
-// In the order a merge applies them: schema before entries, blogs before their articles.
+// In the order a merge applies them: schema before entries, blogs before their articles,
+// and the things menus link to before menus.
 const WRITERS: [string, Writer][] = [
   ["definitions", definitionWriter],
   ["metaobject:", metaobjectWriter],
+  ["shop-metafields", shopMetafieldWriter],
   ["blogs", blogWriter],
   ["pages", pageWriter],
   ["articles", articleWriter],
+  ["collections", collectionWriter],
+  ["menus", menuWriter], // after what menus link to
   ["redirects", redirectWriter],
 ];
 const rank = (section: string) => WRITERS.findIndex(([m]) => (m.endsWith(":") ? section.startsWith(m) : section === m));
