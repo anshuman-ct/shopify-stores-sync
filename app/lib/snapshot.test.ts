@@ -1,27 +1,38 @@
 // Run: node --test app/lib/*.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SNAPSHOT_FILE, blobSha, parse, serialize, snapshotPath } from "./snapshot.ts";
+import { SNAPSHOT_FILE, parseSnapshot, sameRecord, serializeSnapshot, snapshotPath, toEntry, toRecord } from "./snapshot.ts";
 
-test("blobSha matches git's blob ids", () => {
-  assert.equal(blobSha(""), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"); // git hash-object of an empty file
-  assert.equal(blobSha("hello\n"), "ce013625030ba8dba906f756967f9e9ca394464a");
-});
+const page = (fields: Record<string, string | null>) => toRecord("handle", { key: "about", handle: "about", fields });
 
-test("serialize is field-order independent, one field per line, and round-trips", () => {
-  const a = serialize("kb", "external_id", { key: "k", handle: "h", fields: { b: "2", a: null } });
-  const b = serialize("kb", "external_id", { key: "k", handle: "h", fields: { a: null, b: "2" } });
+test("serialize sorts sections, keys and fields, one field per line, and round-trips", () => {
+  const a = serializeSnapshot({ pages: { b: page({ y: "2", x: null }), a: page({}) }, blogs: {} });
+  const b = serializeSnapshot({ blogs: {}, pages: { a: page({}), b: page({ x: null, y: "2" }) } });
   assert.equal(a, b);
-  assert.match(a, /\n {4}"a": null,\n {4}"b": "2"\n/);
-  assert.deepEqual(parse(a), { type: "kb", matchedOn: "external_id", entry: { key: "k", handle: "h", fields: { a: null, b: "2" }, fieldTypes: undefined } });
+  assert.ok(a.indexOf('"blogs"') < a.indexOf('"pages"'));
+  assert.match(a, /\n {8}"x": null,\n {8}"y": "2"\n/);
+  assert.deepEqual(parseSnapshot(a).pages.b.fields, { x: null, y: "2" });
 });
 
-test("snapshotPath escapes keys and SNAPSHOT_FILE reads the shop back", () => {
-  const path = snapshotPath("s.myshopify.com", "kb", "a/b c");
-  assert.equal(path, "stores/s.myshopify.com/metaobjects/kb/a%2Fb%20c.json");
-  assert.equal(SNAPSHOT_FILE.exec(path)?.[1], "s.myshopify.com");
+test("sameRecord ignores key order and treats two missing records as the same", () => {
+  assert.ok(sameRecord(page({ a: "1", b: "2" }), page({ b: "2", a: "1" })));
+  assert.ok(!sameRecord(page({ a: "1" }), page({ a: "2" })));
+  assert.ok(!sameRecord(page({}), undefined));
+  assert.ok(sameRecord(undefined, undefined));
 });
 
-test("parse rejects files that aren't records", () => {
-  assert.throws(() => parse('{"type":"kb"}'), /not a snapshot record/);
+test("toEntry is the inverse of toRecord", () => {
+  const e = { key: "k", handle: "h", fields: { a: "1" }, fieldTypes: { a: "id" } };
+  assert.deepEqual(toEntry("k", toRecord("external_id", e)), e);
+});
+
+test("one file per store", () => {
+  assert.equal(snapshotPath("s.myshopify.com"), "stores/s.myshopify.com.json");
+  assert.equal(SNAPSHOT_FILE.exec("stores/s.myshopify.com.json")?.[1], "s.myshopify.com");
+  assert.equal(SNAPSHOT_FILE.exec("stores/s.myshopify.com/pages/about.json"), null);
+});
+
+test("parseSnapshot rejects files that aren't snapshots", () => {
+  assert.throws(() => parseSnapshot('{"pages":{"about":{"handle":"about"}}}'), /not a store snapshot/);
+  assert.throws(() => parseSnapshot("[]"), /not a store snapshot/);
 });

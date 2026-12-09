@@ -1,4 +1,4 @@
-# Applies merged edits of the repo's store snapshots (stores/<shop>/metaobjects/**)
+# Applies merged edits of the repo's store snapshots (stores/<shop>.json, one file per store)
 # to the stores. "Promote ..." PRs from the compare page edit those files; reviewing
 # and merging the PR is the approval step. "Snapshot ..." PRs only record what a
 # store already has, so applying them writes nothing.

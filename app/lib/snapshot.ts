@@ -1,39 +1,56 @@
-// The repo holds a snapshot of each target store, one file per record under
-// stores/<shop>/metaobjects/<type>/<key>.json. A promotion PR edits those files,
-// so GitHub's diff shows only the lines that change. Pure, so it can be unit-tested.
-import { createHash } from "node:crypto";
+// The repo holds one snapshot file per target store, stores/<shop>.json:
+//   { "<section>": { "<record key>": { handle, matchedOn, fields, fieldTypes } } }
+// Everything is sorted and each field sits on its own line, so a PR that changes one
+// field shows a one-line diff. Pure, so it can be unit-tested.
 import type { Entry } from "./metaobject-diff.ts";
 
-export type SnapshotRecord = { type: string; matchedOn: string; entry: Entry };
+export type SnapshotRecord = {
+  matchedOn: string;
+  handle: string;
+  fields: Record<string, string | null>;
+  fieldTypes?: Record<string, string>;
+};
+/** Section id (e.g. "pages", "metaobject:<type>") → record key → record. */
+export type Snapshot = Record<string, Record<string, SnapshotRecord>>;
 
-export const snapshotDir = (shop: string) => `stores/${shop}/metaobjects/`;
+export const snapshotPath = (shop: string) => `stores/${shop}.json`;
+/** Group 1 is the shop. */
+export const SNAPSHOT_FILE = /^stores\/([^/]+)\.json$/;
 
-export const snapshotPath = (shop: string, type: string, key: string) =>
-  `${snapshotDir(shop)}${encodeURIComponent(type)}/${encodeURIComponent(key)}.json`;
+// Sorted at every level so the same content always serialises the same way, whichever store it came from.
+const canon = (v: unknown): unknown =>
+  v && typeof v === "object" && !Array.isArray(v)
+    ? Object.fromEntries(
+        Object.entries(v)
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([k, x]) => [k, canon(x)]),
+      )
+    : v;
 
-/** Matches snapshotPath; group 1 is the shop. */
-export const SNAPSHOT_FILE = /^stores\/([^/]+)\/metaobjects\/[^/]+\/[^/]+\.json$/;
+export const serializeSnapshot = (s: Snapshot) => `${JSON.stringify(canon(s), null, 2)}\n`;
 
-// Sorted so the same record always serialises the same way, whichever store it came from.
-const sorted = (o?: Record<string, unknown>) =>
-  o && Object.fromEntries(Object.entries(o).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+export const toRecord = (matchedOn: string, e: Entry): SnapshotRecord => ({
+  matchedOn,
+  handle: e.handle,
+  fields: e.fields,
+  ...(e.fieldTypes ? { fieldTypes: e.fieldTypes } : {}),
+});
 
-/** One field per line, so a changed field is a one-line diff. */
-export function serialize(type: string, matchedOn: string, e: Entry): string {
-  const record = { type, matchedOn, key: e.key, handle: e.handle, fields: sorted(e.fields), fieldTypes: sorted(e.fieldTypes) };
-  return `${JSON.stringify(record, null, 2)}\n`;
-}
+export const toEntry = (key: string, r: SnapshotRecord): Entry => ({ key, handle: r.handle, fields: r.fields, fieldTypes: r.fieldTypes });
 
-export function parse(text: string): SnapshotRecord {
-  const { type, matchedOn, key, handle, fields, fieldTypes } = JSON.parse(text);
-  if (typeof type !== "string" || typeof key !== "string" || typeof handle !== "string" || !fields || typeof fields !== "object") {
-    throw new Error("not a snapshot record (needs type, key, handle and fields)");
-  }
-  return { type, matchedOn: typeof matchedOn === "string" ? matchedOn : "handle", entry: { key, handle, fields, fieldTypes } };
-}
+/** Same record as it would be written to the file (missing on both sides counts as the same). */
+export const sameRecord = (a?: SnapshotRecord, b?: SnapshotRecord) => JSON.stringify(canon(a ?? null)) === JSON.stringify(canon(b ?? null));
 
-/** Git's blob id for this text, to compare with the repo's tree without downloading every file. */
-export function blobSha(text: string): string {
-  const bytes = Buffer.from(text);
-  return createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+export function parseSnapshot(text: string): Snapshot {
+  const s = JSON.parse(text);
+  const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+  const ok =
+    isObject(s) &&
+    Object.values(s).every(
+      (records) =>
+        isObject(records) &&
+        Object.values(records).every((r) => isObject(r) && typeof r.handle === "string" && typeof r.matchedOn === "string" && isObject(r.fields)),
+    );
+  if (!ok) throw new Error("not a store snapshot (needs section → key → { handle, matchedOn, fields })");
+  return s as Snapshot;
 }

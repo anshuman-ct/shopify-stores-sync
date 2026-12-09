@@ -14,9 +14,9 @@ import { definitionEntries } from "../lib/definitions";
 import { RESOURCES, fetchResource } from "../lib/resources.server";
 import { diffEntries, type Entry, type EntryDiff, type StoreDiff } from "../lib/metaobject-diff";
 import { buildItem, renderPlan, type ChangeItem, type ChangeSet } from "../lib/changeset";
-import { APPLY_SUPPORTED } from "../lib/apply.server";
-import { openPullRequest, readTree } from "../lib/github.server";
-import { blobSha, serialize, snapshotDir, snapshotPath } from "../lib/snapshot";
+import { APPLY_SUPPORTED, loadSection, sectionMeta } from "../lib/apply.server";
+import { openPullRequest, readFile, readTree } from "../lib/github.server";
+import { parseSnapshot, sameRecord, serializeSnapshot, snapshotPath, toRecord, type Snapshot } from "../lib/snapshot";
 
 // "Pull request" view: what would change in the "to" store (main) if the "from"
 // store (develop) were merged into it. Ticked records can be raised as a GitHub PR that
@@ -57,6 +57,22 @@ async function storesMissing(scope: string | null, stores: string[]) {
   return missing.filter((s): s is string => s !== null);
 }
 
+/** Metafield owner types whose definitions every store in `stores` can read, and notes on the rest. */
+async function readableOwnerTypes(stores: string[]) {
+  const ownerTypes: string[] = [];
+  const skipped = new Map<string, string[]>(); // "<store> hasn't granted <scope>" → owner types
+  for (const [owner, ownerScope] of Object.entries(METAFIELD_OWNER_SCOPES)) {
+    const missing = await storesMissing(ownerScope, stores);
+    if (!missing.length) ownerTypes.push(owner);
+    else {
+      const reason = `${missing.join(" and ")} hasn't granted ${ownerScope}`;
+      skipped.set(reason, [...(skipped.get(reason) ?? []), owner]);
+    }
+  }
+  const notes = [...skipped].map(([reason, owners]) => `Metafield definitions for ${owners.join(", ")} not compared: ${reason}`);
+  return { ownerTypes, notes };
+}
+
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   await authenticate.admin(request);
   const params = new URL(request.url).searchParams;
@@ -83,20 +99,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     }
     if (from === to) return { ...base, stores, error: "Pick two different stores." };
 
-    // Only compare metafield definitions both stores are allowed to see.
-    const ownerTypes: string[] = [];
-    const skipped = new Map<string, string[]>(); // "<store> hasn't granted <scope>" → owner types
-    for (const [owner, ownerScope] of Object.entries(METAFIELD_OWNER_SCOPES)) {
-      const missing = await storesMissing(ownerScope, [from, to]);
-      if (!missing.length) ownerTypes.push(owner);
-      else {
-        const reason = `${missing.join(" and ")} hasn't granted ${ownerScope}`;
-        skipped.set(reason, [...(skipped.get(reason) ?? []), owner]);
-      }
-    }
-    const skippedNotes = [...skipped].map(
-      ([reason, owners]) => `Metafield definitions for ${owners.join(", ")} not compared: ${reason}`,
-    );
+    const { ownerTypes, notes: skippedNotes } = await readableOwnerTypes([from, to]);
 
     const [fromDefs, toDefs] = await Promise.all([fetchDefinitions(from, ownerTypes), fetchDefinitions(to, ownerTypes)]);
     const fromTypes = fieldKeys(fromDefs);
@@ -110,7 +113,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       // Schema first, like migrations at the top of a PR.
       ...(all || scope === "definitions"
         ? [
-            section("definitions", "Definitions", "metaobject type / metafield owner + namespace.key", async () => {
+            section("definitions", "Definitions", sectionMeta("definitions").matchedOn, async () => {
               const diff = diffEntries(
                 definitionEntries(toDefs.metaobjects, toDefs.metafields),
                 definitionEntries(fromDefs.metaobjects, fromDefs.metafields),
@@ -151,18 +154,6 @@ const shortName = (shop: string) => shop.replace(/\.myshopify\.com$/, "");
 const prId = (label: string) =>
   `${new Date().toISOString().replace(/[-:]/g, "").slice(0, 13)}-${label}-${crypto.randomUUID().slice(0, 6)}`;
 
-/** Every metaobject in `shop` as snapshot files, keyed the same way the diff and the PR key them. */
-async function snapshotFiles(shop: string, fromTypes: Map<string, string[]>, toTypes: Map<string, string[]>) {
-  const files: Record<string, string> = {};
-  for (const type of toTypes.keys()) {
-    const keyField = keyFieldFor(fromTypes, toTypes, type);
-    for (const e of await fetchEntries(shop, type, keyField)) {
-      if (e.key) files[snapshotPath(shop, type, e.key)] = serialize(type, keyField ?? "handle", e);
-    }
-  }
-  return files;
-}
-
 /**
  * "Raise PR": re-reads both stores (never trusts the browser's copy) and opens a PR that edits the
  * ticked records' files in the repo's snapshot of the "to" store.
@@ -178,23 +169,50 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (!stores.includes(from) || !stores.includes(to) || from === to) {
       throw new Error("Pick two different stores from the list.");
     }
-    const [fromDefs, toDefs] = await Promise.all([fetchDefinitions(from, []), fetchDefinitions(to, [])]);
+    const [fromDefs, toDefs, { ownerTypes }, snapshotText] = await Promise.all([
+      fetchDefinitions(from, []),
+      fetchDefinitions(to, []),
+      readableOwnerTypes([from, to]),
+      readFile(snapshotPath(to)),
+    ]);
+    const current: Snapshot = snapshotText ? parseSnapshot(snapshotText) : {};
     const fromTypes = fieldKeys(fromDefs);
     const toTypes = fieldKeys(toDefs);
-    const repoFiles = await readTree(snapshotDir(to));
+    // Same keys, labels and owner types as the compare, so records line up with what the page showed.
+    const keyFieldOf = (id: string) => (id.startsWith("metaobject:") ? keyFieldFor(fromTypes, toTypes, id.slice("metaobject:".length)) : undefined);
+    const meta = (id: string) => sectionMeta(id, keyFieldOf(id));
+    const load = (shop: string, id: string) => loadSection(shop, id, { keyField: keyFieldOf(id), ownerTypes });
 
     if (form.get("intent") === "snapshot") {
-      const files = await snapshotFiles(to, fromTypes, toTypes);
-      const changes: Record<string, string | null> = {};
-      for (const [path, text] of Object.entries(files)) if (repoFiles.get(path) !== blobSha(text)) changes[path] = text;
-      for (const path of repoFiles.keys()) if (!(path in files)) changes[path] = null;
-      const count = Object.keys(changes).length;
-      if (!count) return { url: null, error: null, message: `The repo's snapshot of ${to} already matches the store.` };
+      const sections = ["definitions", ...[...toTypes.keys()].map((t) => `metaobject:${t}`), ...RESOURCES.map((r) => r.id)].filter(APPLY_SUPPORTED);
+      const snapshot: Snapshot = {};
+      const notes: string[] = [];
+      for (const id of sections) {
+        const { label, matchedOn, scope } = meta(id);
+        if ((await storesMissing(scope, [to])).length) {
+          notes.push(`${label}: ${to} hasn't granted ${scope}; kept as it was`);
+          if (current[id]) snapshot[id] = current[id];
+          continue;
+        }
+        const records = Object.fromEntries((await load(to, id)).filter((e) => e.key).map((e) => [e.key!, toRecord(matchedOn, e)]));
+        if (Object.keys(records).length) snapshot[id] = records;
+      }
+      const changed = [...new Set([...Object.keys(current), ...Object.keys(snapshot)])].flatMap((id) =>
+        [...new Set([...Object.keys(current[id] ?? {}), ...Object.keys(snapshot[id] ?? {})])].filter((k) => !sameRecord(current[id]?.[k], snapshot[id]?.[k])),
+      ).length;
+      // Files from the earlier one-file-per-record layout go away with the first snapshot.
+      const legacy = [...(await readTree(`stores/${to}/`)).keys()];
+      if (!changed && snapshotText && !legacy.length) {
+        return { url: null, error: null, message: `The repo's snapshot of ${to} already matches the store.` };
+      }
       const url = await openPullRequest({
         branch: `snapshot/${prId(shortName(to))}`,
-        files: changes,
-        title: `Snapshot ${shortName(to)}: ${count} file(s)`,
-        body: `Records ${to} as it is now, so promotion PRs diff against the real store. Merging this writes nothing to the store: every record already matches.`,
+        files: { [snapshotPath(to)]: serializeSnapshot(snapshot), ...Object.fromEntries(legacy.map((p) => [p, null])) },
+        title: `Snapshot ${shortName(to)}: ${changed} record(s) changed`,
+        body: [
+          `Records ${to} as it is now in \`${snapshotPath(to)}\`, so promotion PRs diff against the real store. Merging this writes nothing to the store: every record already matches.`,
+          ...(notes.length ? ["", "Not read this time:", ...notes.map((n) => `- ${n}`)] : []),
+        ].join("\n"),
       });
       return { url, error: null, message: null };
     }
@@ -206,32 +224,32 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
     for (const sectionId of new Set(picks.map((p) => String(p.section)))) {
       const keys = picks.filter((p) => p.section === sectionId).map((p) => String(p.key));
-      const type = sectionId.slice("metaobject:".length);
-      if (!APPLY_SUPPORTED(sectionId) || !fromTypes.has(type)) {
-        keys.forEach((key) => skipped.push({ section: sectionId, key, reason: "applying this isn't supported yet" }));
+      const skip = (reason: string) => keys.forEach((key) => skipped.push({ section: sectionId, key, reason }));
+      const type = sectionId.startsWith("metaobject:") ? sectionId.slice("metaobject:".length) : null;
+      if (!APPLY_SUPPORTED(sectionId) || (type && !fromTypes.has(type))) {
+        skip("applying this isn't supported yet");
         continue;
       }
-      const keyField = keyFieldFor(fromTypes, toTypes, type);
-      const [head, base] = await Promise.all([
-        fetchEntries(from, type, keyField),
-        toTypes.has(type) ? fetchEntries(to, type, keyField) : ([] as Entry[]),
-      ]);
+      const { label, matchedOn, scope } = meta(sectionId);
+      const missing = await storesMissing(scope, [from, to]);
+      if (missing.length) {
+        skip(`${missing.join(" and ")} hasn't granted ${scope}`);
+        continue;
+      }
+      const [head, base] = await Promise.all([load(from, sectionId), type && !toTypes.has(type) ? ([] as Entry[]) : load(to, sectionId)]);
       const byKey = (entries: Entry[]) => new Map(entries.map((e) => [e.key, e]));
       const [heads, bases] = [byKey(head), byKey(base)];
       for (const key of keys) {
-        const item = buildItem(sectionId, `Metaobjects · ${type}`, keyField ?? "handle", bases.get(key), heads.get(key));
+        const item = buildItem(sectionId, label, matchedOn, bases.get(key), heads.get(key));
         if (typeof item === "string") skipped.push({ section: sectionId, key, reason: item });
         else items.push(item);
       }
     }
     if (!items.length) throw new Error(`Nothing to promote: ${skipped.map((s) => `${s.key} (${s.reason})`).join(", ")}`);
 
-    // The PR diff is only honest if the repo's file is what the store has now.
-    const typeOf = (i: ChangeItem) => i.section.slice("metaobject:".length);
-    const pathOf = (i: ChangeItem) => snapshotPath(to, typeOf(i), i.key);
-    const stale = items.filter(
-      (i) => repoFiles.get(pathOf(i)) !== (i.before ? blobSha(serialize(typeOf(i), i.matchedOn, i.before)) : undefined),
-    );
+    // The PR diff is only honest if the repo's records are what the store has now.
+    if (!snapshotText) throw new Error(`There's no snapshot of ${to} in the repo yet. Press "Snapshot ${shortName(to)}", merge that PR, then raise this one.`);
+    const stale = items.filter((i) => !sameRecord(current[i.section]?.[i.key], i.before ? toRecord(i.matchedOn, i.before) : undefined));
     if (stale.length) {
       throw new Error(
         `The repo's snapshot of ${to} doesn't match the store for ${stale.map((i) => i.key).join(", ")}. ` +
@@ -243,7 +261,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const changeSet: ChangeSet = { version: 1, id, createdAt: new Date().toISOString(), from, to, items, skipped };
     const url = await openPullRequest({
       branch: `sync/${id}`,
-      files: Object.fromEntries(items.map((i) => [pathOf(i), serialize(typeOf(i), i.matchedOn, i.after)])),
+      files: { [snapshotPath(to)]: serializeSnapshot(items.reduce((snap, i) => ({ ...snap, [i.section]: { ...snap[i.section], [i.key]: toRecord(i.matchedOn, i.after) } }), current)) },
       title: `Promote ${items.length} record(s): ${shortName(from)} → ${shortName(to)}`,
       body: renderPlan(changeSet),
     });

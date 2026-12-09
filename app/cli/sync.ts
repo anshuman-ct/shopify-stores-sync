@@ -1,12 +1,12 @@
-// Applies what a merge changed in the repo's store snapshots (stores/<shop>/metaobjects/**)
-// to each store. Run by the GitHub workflow on push to main, or locally (needs STORES,
-// SHOPIFY_API_KEY and SHOPIFY_API_SECRET in the environment):
+// Applies what a merge changed in the repo's store snapshots (stores/<shop>.json) to each
+// store, record by record. Run by the GitHub workflow on push to main, or locally (needs
+// STORES, SHOPIFY_API_KEY and SHOPIFY_API_SECRET in the environment):
 //   node --env-file=.env app/cli/sync.ts apply <before-commit> <after-commit> [--dry-run]
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
-import { OK_OUTCOMES, applyChangeSet, renderReport } from "../lib/apply.server.ts";
+import { OK_OUTCOMES, applyChangeSet, renderReport, sectionMeta } from "../lib/apply.server.ts";
 import { buildItem, type ChangeItem } from "../lib/changeset.ts";
-import { SNAPSHOT_FILE, parse } from "../lib/snapshot.ts";
+import { SNAPSHOT_FILE, parseSnapshot, sameRecord, toEntry, type Snapshot } from "../lib/snapshot.ts";
 
 const [command, before, after, ...flags] = process.argv.slice(2);
 const isRef = (r?: string) => !!r && /^[\w./~^-]+$/.test(r) && !r.startsWith("-");
@@ -26,21 +26,34 @@ for (let i = 0; i < parts.length; i += 2) {
   const [status, path] = [parts[i], parts[i + 1]];
   const shop = SNAPSHOT_FILE.exec(path)?.[1];
   if (!shop) {
-    notes.push(`${path}: not a snapshot record`);
+    notes.push(`${path}: ignored (not a store snapshot file)`);
     continue;
   }
   if (status === "D") {
-    notes.push(`${path}: removed from the snapshot only; deletes are never applied`);
+    notes.push(`${path}: snapshot removed; nothing applied (deletes are never applied)`);
     continue;
   }
   try {
-    const head = parse(git("show", `${after}:${path}`));
-    const base = status === "A" ? undefined : parse(git("show", `${before}:${path}`)).entry;
-    const item = buildItem(`metaobject:${head.type}`, `Metaobjects · ${head.type}`, head.matchedOn, base, head.entry);
-    if (typeof item === "string") notes.push(`${path}: ${item}`);
-    else byShop.set(shop, [...(byShop.get(shop) ?? []), item]);
+    const head = parseSnapshot(git("show", `${after}:${path}`));
+    const base: Snapshot = status === "A" ? {} : parseSnapshot(git("show", `${before}:${path}`));
+    const items: ChangeItem[] = [];
+    for (const [section, records] of Object.entries(head)) {
+      for (const [key, record] of Object.entries(records)) {
+        const old = base[section]?.[key];
+        if (sameRecord(old, record)) continue;
+        const item = buildItem(section, sectionMeta(section).label, record.matchedOn, old && toEntry(key, old), toEntry(key, record));
+        if (typeof item === "string") notes.push(`${section} · ${key}: ${item}`);
+        else items.push(item);
+      }
+    }
+    for (const [section, records] of Object.entries(base)) {
+      for (const key of Object.keys(records)) {
+        if (!head[section]?.[key]) notes.push(`${section} · ${key}: removed from the snapshot only; deletes are never applied`);
+      }
+    }
+    if (items.length) byShop.set(shop, items);
   } catch (e) {
-    ok = false; // a file that can't be read is a change that didn't happen
+    ok = false; // a snapshot that can't be read is a change that didn't happen
     notes.push(`${path}: ${e instanceof Error ? e.message : String(e)}`);
   }
 }

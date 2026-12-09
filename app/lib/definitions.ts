@@ -89,7 +89,8 @@ export function definitionEntries(
       name: d.name,
       description: d.description,
       type: d.type.name,
-      pinnedPosition: d.pinnedPosition == null ? null : String(d.pinnedPosition),
+      // Pinned or not, not the position: positions depend on every other pin, and the API can only pin or unpin.
+      pinned: String(d.pinnedPosition != null),
     };
     addCommon(fields, d.access, d.capabilities);
     for (const v of d.validations) fields[`validation.${v.name}`] = mapDefinitionIds(v.value, idToType);

@@ -3,18 +3,22 @@
 
 const API = "https://api.github.com";
 
-async function github<T>(path: string, init: RequestInit = {}): Promise<T> {
+function call(path: string, init: RequestInit = {}, accept = "application/vnd.github+json") {
   const token = process.env.GITHUB_TOKEN;
   if (!token) throw new Error("GITHUB_TOKEN is not set in .env");
-  const res = await fetch(`${API}${path}`, {
+  return fetch(`${API}${path}`, {
     ...init,
     headers: {
-      Accept: "application/vnd.github+json",
+      Accept: accept,
       Authorization: `Bearer ${token}`,
       "X-GitHub-Api-Version": "2022-11-28",
       "Content-Type": "application/json",
     },
   });
+}
+
+async function github<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await call(path, init);
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(`GitHub ${init.method ?? "GET"} ${path} failed: ${res.status} ${body.message ?? ""}`);
   return body as T;
@@ -29,7 +33,7 @@ async function head() {
   return { repo, branch: default_branch, sha: ref.object.sha };
 }
 
-/** Blob id of every file under `prefix` on the default branch, by path. */
+/** Every file under `prefix` on the default branch (path → blob id). */
 export async function readTree(prefix: string): Promise<Map<string, string>> {
   const { repo, sha } = await head();
   const { tree, truncated } = await github<{ tree: { path: string; type: string; sha: string }[]; truncated: boolean }>(
@@ -37,6 +41,16 @@ export async function readTree(prefix: string): Promise<Map<string, string>> {
   );
   if (truncated) throw new Error("The repo is too large to read in one call");
   return new Map(tree.filter((t) => t.type === "blob" && t.path.startsWith(prefix)).map((t) => [t.path, t.sha]));
+}
+
+/** A file's text on the default branch, or null if it doesn't exist. */
+export async function readFile(path: string): Promise<string | null> {
+  const { repo, sha } = await head();
+  // The raw media type works past the 1 MB limit of the JSON contents response.
+  const res = await call(`/repos/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${sha}`, {}, "application/vnd.github.raw+json");
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`GitHub GET ${path} failed: ${res.status}`);
+  return res.text();
 }
 
 /** Opens a PR with one commit that writes `files` (null deletes the file). */

@@ -1,18 +1,40 @@
 // Writes merged snapshot edits to their target store. Each item is checked first:
 // if the store already matches, nothing is written; if it no longer looks like the
 // snapshot's before-state, the item is skipped instead of overwriting someone's
-// later edit. Nothing is ever deleted.
-import { fetchEntries, gql, listStores } from "./stores.server.ts";
+// later edit. Then it's written and read back. Nothing is ever deleted.
+import { fetchDefinitions, fetchEntries, gql, listStores } from "./stores.server.ts";
+import { definitionEntries } from "./definitions.ts";
+import { RESOURCES, fetchResource } from "./resources.server.ts";
 import { sameFields, type ChangeItem, type ChangeSet } from "./changeset.ts";
-import { HANDLE_FIELD } from "./metaobject-diff.ts";
+import { HANDLE_FIELD, type Entry } from "./metaobject-diff.ts";
 
 export type Outcome = "applied" | "would apply" | "in sync" | "skipped" | "failed";
 /** Outcomes that don't need anyone's attention. */
 export const OK_OUTCOMES: Outcome[] = ["applied", "would apply", "in sync"];
 export type ItemResult = { item: ChangeItem; outcome: Outcome; detail: string };
 
-/** Sections apply can write today; the page only lets you tick these. */
-export const APPLY_SUPPORTED = (section: string) => section.startsWith("metaobject:");
+/** Label, key description and read scope of a compare-page section. */
+export function sectionMeta(section: string, keyField?: string): { label: string; matchedOn: string; scope: string | null } {
+  if (section.startsWith("metaobject:")) {
+    return { label: `Metaobjects · ${section.slice("metaobject:".length)}`, matchedOn: keyField ?? "handle", scope: null };
+  }
+  if (section === "definitions") return { label: "Definitions", matchedOn: "metaobject type / metafield owner + namespace.key", scope: null };
+  const r = RESOURCES.find((x) => x.id === section);
+  if (!r) throw new Error(`Unknown section ${section}`);
+  return { label: r.label, matchedOn: r.matchedOn, scope: r.scope };
+}
+
+/** One section's records in `shop`, read the same way the compare page reads them. */
+export async function loadSection(shop: string, section: string, opts: { keyField?: string; ownerTypes?: string[] } = {}) {
+  if (section.startsWith("metaobject:")) return fetchEntries(shop, section.slice("metaobject:".length), opts.keyField);
+  if (section === "definitions") {
+    const d = await fetchDefinitions(shop, opts.ownerTypes ?? []);
+    return definitionEntries(d.metaobjects, d.metafields);
+  }
+  const r = RESOURCES.find((x) => x.id === section);
+  if (!r) throw new Error(`Unknown section ${section}`);
+  return fetchResource(shop, r);
+}
 
 type Node = { id: string; handle?: string; sku?: string | null; title?: string; blog?: { handle: string } } | null;
 
@@ -56,18 +78,45 @@ export async function resolveLabel(shop: string, label: string): Promise<string>
   return id;
 }
 
-/** A metaobject field value with its references rewritten to the target store's IDs. */
+/** Undoes storeNeutral for a value written to `shop`, refusing what can't be mapped back. */
+function forStore(shop: string, value: string): string {
+  // shortcut: CDN files (file:<name>) and customer-account links can't be mapped back; needs read_files and the shop ID.
+  if (/(^|[\s"'(=])file:[^\s"'<>)]+/.test(value) || value.includes("shopify.com/{store}/")) {
+    throw new Error("contains a Shopify file or customer-account link, which can't be applied yet");
+  }
+  return value.replaceAll("{store}", shop);
+}
+
+/** A metaobject or metafield value with its references rewritten to the target store's IDs. */
 async function targetValue(shop: string, type: string | undefined, value: string | null): Promise<string> {
   if (value === null) return ""; // empty string clears a field
-  if (!type?.includes("reference")) return value;
+  if (!type?.includes("reference")) return forStore(shop, value);
   if (!type.startsWith("list.")) return resolveLabel(shop, value);
   return JSON.stringify(await Promise.all((JSON.parse(value) as string[]).map((l) => resolveLabel(shop, l))));
 }
 
-async function applyMetaobject(shop: string, item: ChangeItem, dryRun: boolean): Promise<ItemResult> {
-  const type = item.section.slice("metaobject:".length);
-  const keyField = item.matchedOn === "handle" ? undefined : item.matchedOn;
-  const find = async () => (await fetchEntries(shop, type, keyField)).find((e) => e.key === item.key);
+/** Runs a mutation aliased `r` and throws its user errors. */
+async function mutate(shop: string, query: string, variables: Record<string, unknown>) {
+  const data = await gql<{ r: { userErrors: { field?: string[] | null; message: string }[] } }>(shop, query, variables);
+  const errors = data.r.userErrors;
+  if (errors.length) throw new Error(errors.map((e) => `${e.field?.join(".") ?? ""}: ${e.message}`).join("; "));
+}
+
+/** Fields the PR changes: every non-empty field when the record is new. */
+const changedFields = (item: ChangeItem) =>
+  item.status === "added"
+    ? Object.keys(item.after.fields).filter((k) => item.after.fields[k] !== null)
+    : item.changes.map((c) => c.field).filter((f) => f !== HANDLE_FIELD);
+
+type Writer = {
+  /** The target's records in the item's section. */
+  load: (shop: string, item: ChangeItem) => Promise<Entry[]>;
+  /** Writes the item (in a dry run, only checks it can); returns what it writes. Throws to refuse. */
+  write: (shop: string, item: ChangeItem, current: Entry | undefined, dryRun: boolean) => Promise<string>;
+};
+
+async function applyItem(shop: string, item: ChangeItem, dryRun: boolean, writer: Writer): Promise<ItemResult> {
+  const find = async () => (await writer.load(shop, item)).find((e) => e.key === item.key);
 
   const current = await find();
   // Snapshot PRs, and promotions applied earlier, land here: nothing to write.
@@ -80,52 +129,307 @@ async function applyMetaobject(shop: string, item: ChangeItem, dryRun: boolean):
     }
   }
 
-  // Modified: write only what the PR shows. Added: write every field.
-  const keys =
-    item.status === "modified"
-      ? item.changes.map((c) => c.field).filter((f) => f !== HANDLE_FIELD)
-      : Object.keys(item.after.fields).filter((k) => item.after.fields[k] !== null);
-  let fields: { key: string; value: string }[];
+  let wrote: string;
   try {
-    fields = await Promise.all(
-      keys.map(async (key) => ({ key, value: await targetValue(shop, item.after.fieldTypes?.[key], item.after.fields[key]) })),
-    );
+    wrote = (await writer.write(shop, item, current, dryRun)) || "the handle";
   } catch (e) {
     return { item, outcome: "failed", detail: e instanceof Error ? e.message : String(e) };
   }
-  if (dryRun) return { item, outcome: "would apply", detail: `would write ${keys.join(", ") || "the handle"}` };
-
-  const handleChanged = item.changes.some((c) => c.field === HANDLE_FIELD);
-  const data = await gql<{ metaobjectUpsert: { userErrors: { field: string[]; message: string }[] } }>(
-    shop,
-    `mutation($handle: MetaobjectHandleInput!, $metaobject: MetaobjectUpsertInput!) {
-      metaobjectUpsert(handle: $handle, metaobject: $metaobject) { metaobject { id } userErrors { field message } }
-    }`,
-    {
-      handle: { type, handle: current?.handle ?? item.after.handle },
-      metaobject: { fields, ...(handleChanged ? { handle: item.after.handle } : {}) },
-    },
-  );
-  const errors = data.metaobjectUpsert.userErrors;
-  if (errors.length) return { item, outcome: "failed", detail: errors.map((e) => `${e.field?.join(".")}: ${e.message}`).join("; ") };
+  if (dryRun) return { item, outcome: "would apply", detail: `would write ${wrote}` };
 
   const written = await find();
   return written && sameFields(written, item.after)
-    ? { item, outcome: "applied", detail: `wrote ${keys.join(", ") || "the handle"}` }
+    ? { item, outcome: "applied", detail: `wrote ${wrote}` }
     : { item, outcome: "failed", detail: `written, but ${shop} still differs from the PR; check it in admin` };
 }
+
+// ---- Metaobject entries ----
+
+const metaobjectWriter: Writer = {
+  load: (shop, item) => fetchEntries(shop, item.section.slice("metaobject:".length), item.matchedOn === "handle" ? undefined : item.matchedOn),
+  async write(shop, item, current, dryRun) {
+    const keys = changedFields(item);
+    const fields = await Promise.all(
+      keys.map(async (key) => ({ key, value: await targetValue(shop, item.after.fieldTypes?.[key], item.after.fields[key]) })),
+    );
+    const handleChanged = item.changes.some((c) => c.field === HANDLE_FIELD);
+    if (!dryRun) {
+      await mutate(
+        shop,
+        `mutation($handle: MetaobjectHandleInput!, $metaobject: MetaobjectUpsertInput!) {
+          r: metaobjectUpsert(handle: $handle, metaobject: $metaobject) { userErrors { field message } }
+        }`,
+        {
+          handle: { type: item.section.slice("metaobject:".length), handle: current?.handle ?? item.after.handle },
+          metaobject: { fields, ...(handleChanged ? { handle: item.after.handle } : {}) },
+        },
+      );
+    }
+    return keys.join(", ");
+  },
+};
+
+// ---- Pages, blogs, articles, redirects ----
+
+type Fields = Record<string, string | null>;
+const bool = (v: string | null | undefined) => (v == null ? undefined : v === "true");
+const html = (shop: string, v: string | null | undefined) => (v == null ? null : forStore(shop, v));
+
+/** MetafieldInputs for the record's metafields (flattened as metafields[ns.key].*). */
+async function metafieldInputs(shop: string, item: ChangeItem) {
+  const ids = new Set(
+    [...Object.keys(item.after.fields), ...Object.keys(item.before?.fields ?? {})]
+      .map((k) => /^metafields\[(.+?)\]\./.exec(k)?.[1])
+      .filter((id): id is string => !!id),
+  );
+  const inputs = [];
+  for (const id of ids) {
+    const f = (name: string) => item.after.fields[`metafields[${id}].${name}`];
+    if (f("value") == null) {
+      if (item.before?.fields[`metafields[${id}].value`] != null) throw new Error(`removing metafield ${id} isn't applied (deletes are never applied)`);
+      continue;
+    }
+    inputs.push({ namespace: f("namespace"), key: f("key"), type: f("type"), value: await targetValue(shop, f("type") ?? undefined, f("value")) });
+  }
+  return inputs;
+}
+
+async function redirectId(shop: string, path: string): Promise<string> {
+  const d = await gql<{ r: { nodes: { id: string; path: string }[] } }>(
+    shop,
+    `query($q: String!) { r: urlRedirects(first: 10, query: $q) { nodes { id path } } }`,
+    { q: `path:${JSON.stringify(path)}` },
+  );
+  const id = d.r.nodes.find((n) => n.path === path)?.id;
+  if (!id) throw new Error(`redirect ${path} doesn't exist in ${shop}`);
+  return id;
+}
+
+/** Create-or-update writer for a content resource. `kind` is the mutation prefix (pageCreate, pageUpdate, ...). */
+function contentWriter(
+  kind: "page" | "blog" | "article" | "urlRedirect",
+  findId: (shop: string, key: string) => Promise<string>,
+  input: (shop: string, f: Fields, item: ChangeItem) => Promise<Record<string, unknown>>,
+): Writer {
+  const T = kind[0].toUpperCase() + kind.slice(1);
+  const [createType, updateType] = kind === "urlRedirect" ? ["UrlRedirectInput", "UrlRedirectInput"] : [`${T}CreateInput`, `${T}UpdateInput`];
+  return {
+    load: (shop, item) => loadSection(shop, item.section),
+    async write(shop, item, current, dryRun) {
+      const data = await input(shop, item.after.fields, item);
+      const id = current ? await findId(shop, item.key) : null;
+      if (!dryRun) {
+        await (id
+          ? mutate(shop, `mutation($id: ID!, $input: ${updateType}!) { r: ${kind}Update(id: $id, ${kind}: $input) { userErrors { field message } } }`, { id, input: data })
+          : mutate(shop, `mutation($input: ${createType}!) { r: ${kind}Create(${kind}: $input) { userErrors { field message } } }`, { input: data }));
+      }
+      return changedFields(item).join(", ");
+    },
+  };
+}
+
+const pageWriter = contentWriter("page", (shop, key) => resolveLabel(shop, `Page:${key}`), async (shop, f, item) => ({
+  title: f.title,
+  handle: f.handle,
+  body: html(shop, f.body),
+  isPublished: bool(f.isPublished),
+  templateSuffix: f.templateSuffix,
+  metafields: await metafieldInputs(shop, item),
+}));
+
+const blogWriter = contentWriter("blog", (shop, key) => resolveLabel(shop, `Blog:${key}`), async (shop, f, item) => ({
+  title: f.title,
+  handle: f.handle,
+  commentPolicy: f.commentPolicy ?? undefined,
+  templateSuffix: f.templateSuffix,
+  metafields: await metafieldInputs(shop, item),
+}));
+
+const articleWriter = contentWriter("article", (shop, key) => resolveLabel(shop, `Article:${key}`), async (shop, f, item) => {
+  // shortcut: article images are CDN files (file:<name>); applying them needs read_files to find the file in the target.
+  if (changedFields(item).some((k) => k.startsWith("image."))) throw new Error("article images can't be applied yet");
+  return {
+    blogId: await resolveLabel(shop, `Blog:${f["blog.handle"]}`),
+    title: f.title,
+    handle: f.handle,
+    body: html(shop, f.body),
+    summary: html(shop, f.summary),
+    tags: f.tags ? JSON.parse(f.tags) : [],
+    isPublished: bool(f.isPublished),
+    templateSuffix: f.templateSuffix,
+    author: { name: f["author.name"] },
+    metafields: await metafieldInputs(shop, item),
+  };
+});
+
+const redirectWriter = contentWriter("urlRedirect", redirectId, async (shop, f) => ({ path: f.path, target: html(shop, f.target) }));
+
+// ---- Metaobject and metafield definitions ----
+
+const MO_DEF = "metaobject definition · ";
+const MF_DEF = "metafield definition · ";
+
+async function metaobjectDefinitionId(shop: string, type: string): Promise<string> {
+  const d = await gql<{ d: { id: string } | null }>(shop, `query($t: String!) { d: metaobjectDefinitionByType(type: $t) { id } }`, { t: type });
+  if (!d.d) throw new Error(`metaobject definition ${type} doesn't exist in ${shop}; promote it first`);
+  return d.d.id;
+}
+
+/** Validations under `prefix`, with "MetaobjectDefinition:<type>" mapped back to the target's definition IDs. */
+async function validationInputs(shop: string, f: Fields, prefix: string) {
+  const out = [];
+  for (const [k, v] of Object.entries(f)) {
+    if (!k.startsWith(prefix) || v === null) continue;
+    let value = v;
+    for (const [label, type] of v.matchAll(/MetaobjectDefinition:([\w$:-]+)/g)) value = value.replace(label, await metaobjectDefinitionId(shop, type));
+    out.push({ name: k.slice(prefix.length), value });
+  }
+  return out;
+}
+
+/** {name: {enabled}} for each capability.* field. */
+function capabilityInputs(f: Fields, current?: Fields, unsupported: string[] = []) {
+  const caps: Record<string, { enabled: boolean }> = {};
+  for (const [k, v] of Object.entries(f)) {
+    if (!k.startsWith("capability.") || v === null) continue;
+    const name = k.slice("capability.".length);
+    if (unsupported.includes(name)) {
+      if (current?.[k] === v) continue; // unchanged: leave its settings alone
+      // shortcut: these capabilities need settings (URL handle, SEO keys) the snapshot doesn't hold; turn them on in admin.
+      if (v === "true") throw new Error(`the ${name} capability can't be turned on by the app yet`);
+    }
+    caps[name] = { enabled: v === "true" };
+  }
+  return caps;
+}
+
+/** Admin access can only be set on app-owned definitions; refuse instead of silently skipping it. */
+function checkAdminAccess(item: ChangeItem) {
+  if (changedFields(item).includes("access.admin") && item.status === "modified") throw new Error("admin access can't be changed by the app");
+}
+
+async function writeMetaobjectDefinition(shop: string, item: ChangeItem, current: Entry | undefined, dryRun: boolean) {
+  const type = item.key.slice(MO_DEF.length);
+  const f = item.after.fields;
+  if (!current && /^(shopify|app)--/.test(type)) throw new Error(`${type} is a Shopify- or app-reserved type; enable it in ${shop} first`);
+  checkAdminAccess(item);
+
+  const order = JSON.parse(f.fieldOrder ?? "[]") as string[];
+  const field = async (k: string) => ({
+    key: k,
+    name: f[`field.${k}.name`],
+    description: f[`field.${k}.description`],
+    required: f[`field.${k}.required`] === "true",
+    validations: await validationInputs(shop, f, `field.${k}.validation.`),
+  });
+  const common = {
+    name: f.name,
+    description: f.description,
+    displayNameKey: f.displayNameKey,
+    access: { storefront: f["access.storefront"] },
+    capabilities: capabilityInputs(f, current?.fields, ["onlineStore", "renderable"]),
+  };
+
+  if (!current) {
+    const fieldDefinitions = await Promise.all(order.map(async (k) => ({ ...(await field(k)), type: f[`field.${k}.type`] })));
+    if (!dryRun) {
+      await mutate(
+        shop,
+        `mutation($d: MetaobjectDefinitionCreateInput!) { r: metaobjectDefinitionCreate(definition: $d) { userErrors { field message } } }`,
+        { d: { type, ...common, fieldDefinitions } },
+      );
+    }
+    return changedFields(item).join(", ");
+  }
+
+  const currentOrder = JSON.parse(current.fields.fieldOrder ?? "[]") as string[];
+  const removed = currentOrder.filter((k) => !order.includes(k));
+  if (removed.length) throw new Error(`removing field(s) ${removed.join(", ")} isn't applied (deletes are never applied)`);
+  const ops = await Promise.all(
+    order.map(async (k) => {
+      if (!currentOrder.includes(k)) return { create: { ...(await field(k)), type: f[`field.${k}.type`] } };
+      if (current.fields[`field.${k}.type`] !== f[`field.${k}.type`]) {
+        throw new Error(`field ${k} changes type; Shopify can't change a field's type, so recreate it in ${shop}`);
+      }
+      return { update: await field(k) };
+    }),
+  );
+  if (!dryRun) {
+    await mutate(
+      shop,
+      `mutation($id: ID!, $d: MetaobjectDefinitionUpdateInput!) { r: metaobjectDefinitionUpdate(id: $id, definition: $d) { userErrors { field message } } }`,
+      {
+        id: await metaobjectDefinitionId(shop, type),
+        d: { ...common, fieldDefinitions: ops, resetFieldOrder: current.fields.fieldOrder !== f.fieldOrder },
+      },
+    );
+  }
+  return changedFields(item).join(", ");
+}
+
+async function writeMetafieldDefinition(shop: string, item: ChangeItem, current: Entry | undefined, dryRun: boolean) {
+  const [ownerType, nsKey] = item.key.slice(MF_DEF.length).split(" · ");
+  const dot = nsKey.lastIndexOf(".");
+  const f = item.after.fields;
+  checkAdminAccess(item);
+  if (current && current.fields.type !== f.type) throw new Error(`type changes from ${current.fields.type} to ${f.type}; Shopify can't change a metafield definition's type`);
+
+  const definition = {
+    namespace: nsKey.slice(0, dot),
+    key: nsKey.slice(dot + 1),
+    ownerType,
+    name: f.name,
+    description: f.description,
+    validations: await validationInputs(shop, f, "validation."),
+    pin: f.pinned === "true",
+    access: { storefront: f["access.storefront"], customerAccount: f["access.customerAccount"] },
+    capabilities: capabilityInputs(f),
+  };
+  if (!dryRun) {
+    await (current
+      ? mutate(shop, `mutation($d: MetafieldDefinitionUpdateInput!) { r: metafieldDefinitionUpdate(definition: $d) { userErrors { field message } } }`, { d: definition })
+      : mutate(shop, `mutation($d: MetafieldDefinitionInput!) { r: metafieldDefinitionCreate(definition: $d) { userErrors { field message } } }`, {
+          d: { ...definition, type: f.type },
+        }));
+  }
+  return changedFields(item).join(", ");
+}
+
+const definitionWriter: Writer = {
+  // Read only the owner type this definition belongs to; it may need a scope other owners don't.
+  load: (shop, item) =>
+    loadSection(shop, "definitions", { ownerTypes: item.key.startsWith(MF_DEF) ? [item.key.slice(MF_DEF.length).split(" · ")[0]] : [] }),
+  write: (shop, item, current, dryRun) =>
+    item.key.startsWith(MO_DEF) ? writeMetaobjectDefinition(shop, item, current, dryRun) : writeMetafieldDefinition(shop, item, current, dryRun),
+};
+
+// In the order a merge applies them: schema before entries, blogs before their articles.
+const WRITERS: [string, Writer][] = [
+  ["definitions", definitionWriter],
+  ["metaobject:", metaobjectWriter],
+  ["blogs", blogWriter],
+  ["pages", pageWriter],
+  ["articles", articleWriter],
+  ["redirects", redirectWriter],
+];
+const rank = (section: string) => WRITERS.findIndex(([m]) => (m.endsWith(":") ? section.startsWith(m) : section === m));
+
+/** Sections apply can write; the page only lets you tick these. */
+export const APPLY_SUPPORTED = (section: string) => rank(section) >= 0;
 
 export async function applyChangeSet(cs: ChangeSet, { dryRun = false } = {}): Promise<ItemResult[]> {
   if (cs.version !== 1) throw new Error(`Unknown change set version ${cs.version}`);
   if (!listStores().includes(cs.to)) throw new Error(`${cs.to} is not in STORES; refusing to write to it`);
+  // Metaobject definitions before metafield definitions, which can reference them.
+  const order = (i: ChangeItem) => rank(i.section) * 2 + (i.key.startsWith(MF_DEF) ? 1 : 0);
   const results: ItemResult[] = [];
-  for (const item of cs.items) {
+  for (const item of [...cs.items].sort((a, b) => order(a) - order(b))) {
     if (!APPLY_SUPPORTED(item.section)) {
       results.push({ item, outcome: "skipped", detail: `applying ${item.label} isn't supported yet` });
       continue;
     }
     try {
-      results.push(await applyMetaobject(cs.to, item, dryRun));
+      results.push(await applyItem(cs.to, item, dryRun, WRITERS[rank(item.section)][1]));
     } catch (e) {
       results.push({ item, outcome: "failed", detail: e instanceof Error ? e.message : String(e) });
     }

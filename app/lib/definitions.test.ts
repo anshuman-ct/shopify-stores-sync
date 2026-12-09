@@ -97,3 +97,14 @@ test("metafield definitions are keyed by owner + namespace.key", () => {
     { field: "type", before: "single_line_text_field", after: "multi_line_text_field" },
   ]);
 });
+
+test("pin position doesn't show as a change, pinning does", () => {
+  const mf = (pinnedPosition: number | null): MetafieldDefinitionNode => ({
+    namespace: "custom", key: "care", name: "Care", description: null, ownerType: "PRODUCT", type: { name: "boolean" },
+    validations: [], pinnedPosition, access: { admin: "PUBLIC_READ_WRITE", storefront: "NONE", customerAccount: "NONE" }, capabilities: {},
+  });
+  assert.equal(diffEntries(definitionEntries([], [mf(1)]), definitionEntries([], [mf(3)])).modified.length, 0);
+  assert.deepEqual(diffEntries(definitionEntries([], [mf(null)]), definitionEntries([], [mf(2)])).modified[0].changes, [
+    { field: "pinned", before: "false", after: "true" },
+  ]);
+});
