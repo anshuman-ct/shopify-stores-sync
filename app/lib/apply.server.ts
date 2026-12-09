@@ -1,11 +1,14 @@
-// Writes a merged change set to its target store. Each item is checked first:
-// if the target no longer looks like it did when the PR was raised, the item is
-// skipped instead of overwriting someone's later edit. Nothing is ever deleted.
+// Writes merged snapshot edits to their target store. Each item is checked first:
+// if the store already matches, nothing is written; if it no longer looks like the
+// snapshot's before-state, the item is skipped instead of overwriting someone's
+// later edit. Nothing is ever deleted.
 import { fetchEntries, gql, listStores } from "./stores.server.ts";
 import { sameFields, type ChangeItem, type ChangeSet } from "./changeset.ts";
 import { HANDLE_FIELD } from "./metaobject-diff.ts";
 
-export type Outcome = "applied" | "would apply" | "skipped" | "failed";
+export type Outcome = "applied" | "would apply" | "in sync" | "skipped" | "failed";
+/** Outcomes that don't need anyone's attention. */
+export const OK_OUTCOMES: Outcome[] = ["applied", "would apply", "in sync"];
 export type ItemResult = { item: ChangeItem; outcome: Outcome; detail: string };
 
 /** Sections apply can write today; the page only lets you tick these. */
@@ -67,6 +70,8 @@ async function applyMetaobject(shop: string, item: ChangeItem, dryRun: boolean):
   const find = async () => (await fetchEntries(shop, type, keyField)).find((e) => e.key === item.key);
 
   const current = await find();
+  // Snapshot PRs, and promotions applied earlier, land here: nothing to write.
+  if (current && sameFields(current, item.after)) return { item, outcome: "in sync", detail: `${shop} already matches` };
   if (item.status === "added" && current) return { item, outcome: "skipped", detail: `already exists in ${shop}` };
   if (item.status === "modified") {
     if (!current) return { item, outcome: "skipped", detail: `was deleted in ${shop} after the PR was raised` };
@@ -129,9 +134,9 @@ export async function applyChangeSet(cs: ChangeSet, { dryRun = false } = {}): Pr
 }
 
 export function renderReport(cs: ChangeSet, results: ItemResult[], dryRun: boolean): string {
-  const icon: Record<Outcome, string> = { applied: "✅", "would apply": "🔍", skipped: "⏭️", failed: "❌" };
+  const icon: Record<Outcome, string> = { applied: "✅", "would apply": "🔍", "in sync": "➖", skipped: "⏭️", failed: "❌" };
   return [
-    `## ${dryRun ? "Dry run of" : "Applied"} change set \`${cs.id}\` → \`${cs.to}\``,
+    `## ${dryRun ? "Dry run of" : "Applied"} \`${cs.id}\` → \`${cs.to}\``,
     "",
     "| | Record | Result |",
     "|---|---|---|",

@@ -1,6 +1,7 @@
-// A change set is the file a "Raise PR" commits: the ticked records, what the
-// target looked like when the PR was raised (so apply can refuse to overwrite
-// later edits), and what to write. Pure, so it can be unit-tested.
+// A change set is a list of records to promote: what the target looked like
+// before (so apply can refuse to overwrite later edits) and what to write. The
+// compare page builds one for the PR description; the CLI builds one from a
+// merge's snapshot diff. Pure, so it can be unit-tested.
 import { diffEntries, type Entry, type FieldChange } from "./metaobject-diff.ts";
 
 export type ChangeItem = {

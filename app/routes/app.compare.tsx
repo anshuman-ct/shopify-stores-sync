@@ -15,11 +15,13 @@ import { RESOURCES, fetchResource } from "../lib/resources.server";
 import { diffEntries, type Entry, type EntryDiff, type StoreDiff } from "../lib/metaobject-diff";
 import { buildItem, renderPlan, type ChangeItem, type ChangeSet } from "../lib/changeset";
 import { APPLY_SUPPORTED } from "../lib/apply.server";
-import { openPullRequest } from "../lib/github.server";
+import { openPullRequest, readTree } from "../lib/github.server";
+import { blobSha, serialize, snapshotDir, snapshotPath } from "../lib/snapshot";
 
 // "Pull request" view: what would change in the "to" store (main) if the "from"
-// store (develop) were merged into it. Ticked records can be raised as a GitHub PR;
-// merging it applies them to the "to" store (see app/cli/sync.ts and .github/workflows).
+// store (develop) were merged into it. Ticked records can be raised as a GitHub PR that
+// edits the repo's snapshot of the "to" store (app/lib/snapshot.ts); merging it applies
+// them to the store (see app/cli/sync.ts and .github/workflows).
 // Query params: ?from=<store>&to=<store>&scope=<all | definitions | metaobjects | metaobject:<type> | resource id>
 
 const MATCH_FIELD = "external_id"; // used when a type has it; otherwise entries match on handle
@@ -146,7 +148,26 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
 const shortName = (shop: string) => shop.replace(/\.myshopify\.com$/, "");
 
-/** "Raise PR": re-reads both stores (never trusts the browser's copy), builds the change set, opens the PR. */
+const prId = (label: string) =>
+  `${new Date().toISOString().replace(/[-:]/g, "").slice(0, 13)}-${label}-${crypto.randomUUID().slice(0, 6)}`;
+
+/** Every metaobject in `shop` as snapshot files, keyed the same way the diff and the PR key them. */
+async function snapshotFiles(shop: string, fromTypes: Map<string, string[]>, toTypes: Map<string, string[]>) {
+  const files: Record<string, string> = {};
+  for (const type of toTypes.keys()) {
+    const keyField = keyFieldFor(fromTypes, toTypes, type);
+    for (const e of await fetchEntries(shop, type, keyField)) {
+      if (e.key) files[snapshotPath(shop, type, e.key)] = serialize(type, keyField ?? "handle", e);
+    }
+  }
+  return files;
+}
+
+/**
+ * "Raise PR": re-reads both stores (never trusts the browser's copy) and opens a PR that edits the
+ * ticked records' files in the repo's snapshot of the "to" store.
+ * "Snapshot": opens a PR that makes the repo's snapshot of the "to" store match the store as it is now.
+ */
 export const action = async ({ request }: ActionFunctionArgs) => {
   await authenticate.admin(request);
   const form = await request.formData();
@@ -157,12 +178,29 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (!stores.includes(from) || !stores.includes(to) || from === to) {
       throw new Error("Pick two different stores from the list.");
     }
-    const picks = JSON.parse(String(form.get("items") ?? "[]")) as { section: string; key: string }[];
-    if (!Array.isArray(picks) || !picks.length) throw new Error("Tick at least one record.");
-
     const [fromDefs, toDefs] = await Promise.all([fetchDefinitions(from, []), fetchDefinitions(to, [])]);
     const fromTypes = fieldKeys(fromDefs);
     const toTypes = fieldKeys(toDefs);
+    const repoFiles = await readTree(snapshotDir(to));
+
+    if (form.get("intent") === "snapshot") {
+      const files = await snapshotFiles(to, fromTypes, toTypes);
+      const changes: Record<string, string | null> = {};
+      for (const [path, text] of Object.entries(files)) if (repoFiles.get(path) !== blobSha(text)) changes[path] = text;
+      for (const path of repoFiles.keys()) if (!(path in files)) changes[path] = null;
+      const count = Object.keys(changes).length;
+      if (!count) return { url: null, error: null, message: `The repo's snapshot of ${to} already matches the store.` };
+      const url = await openPullRequest({
+        branch: `snapshot/${prId(shortName(to))}`,
+        files: changes,
+        title: `Snapshot ${shortName(to)}: ${count} file(s)`,
+        body: `Records ${to} as it is now, so promotion PRs diff against the real store. Merging this writes nothing to the store: every record already matches.`,
+      });
+      return { url, error: null, message: null };
+    }
+
+    const picks = JSON.parse(String(form.get("items") ?? "[]")) as { section: string; key: string }[];
+    if (!Array.isArray(picks) || !picks.length) throw new Error("Tick at least one record.");
     const items: ChangeItem[] = [];
     const skipped: ChangeSet["skipped"] = [];
 
@@ -188,19 +226,30 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
     if (!items.length) throw new Error(`Nothing to promote: ${skipped.map((s) => `${s.key} (${s.reason})`).join(", ")}`);
 
-    const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 13);
-    const id = `${stamp}-${shortName(from)}-to-${shortName(to)}-${crypto.randomUUID().slice(0, 6)}`;
+    // The PR diff is only honest if the repo's file is what the store has now.
+    const typeOf = (i: ChangeItem) => i.section.slice("metaobject:".length);
+    const pathOf = (i: ChangeItem) => snapshotPath(to, typeOf(i), i.key);
+    const stale = items.filter(
+      (i) => repoFiles.get(pathOf(i)) !== (i.before ? blobSha(serialize(typeOf(i), i.matchedOn, i.before)) : undefined),
+    );
+    if (stale.length) {
+      throw new Error(
+        `The repo's snapshot of ${to} doesn't match the store for ${stale.map((i) => i.key).join(", ")}. ` +
+          `Press "Snapshot ${shortName(to)}", merge that PR, then raise this one again.`,
+      );
+    }
+
+    const id = prId(`${shortName(from)}-to-${shortName(to)}`);
     const changeSet: ChangeSet = { version: 1, id, createdAt: new Date().toISOString(), from, to, items, skipped };
     const url = await openPullRequest({
       branch: `sync/${id}`,
-      path: `changes/${id}.json`,
-      content: `${JSON.stringify(changeSet, null, 2)}\n`,
+      files: Object.fromEntries(items.map((i) => [pathOf(i), serialize(typeOf(i), i.matchedOn, i.after)])),
       title: `Promote ${items.length} record(s): ${shortName(from)} → ${shortName(to)}`,
       body: renderPlan(changeSet),
     });
-    return { url, error: null };
+    return { url, error: null, message: null };
   } catch (e) {
-    return { url: null, error: e instanceof Error ? e.message : String(e) };
+    return { url: null, error: e instanceof Error ? e.message : String(e), message: null };
   }
 };
 
@@ -315,6 +364,7 @@ export default function Compare() {
         }),
     };
   };
+  const takeSnapshot = () => fetcher.submit({ intent: "snapshot", from: data.from, to: data.to }, { method: "POST" });
   const raisePr = () =>
     fetcher.submit(
       {
@@ -400,10 +450,17 @@ export default function Compare() {
               >
                 {`Raise PR with ${picked.size} record(s)`}
               </s-button>
-              <s-text color="subdued">Merging the PR applies the ticked records to {data.to}.</s-text>
+              <s-button onClick={takeSnapshot} {...(fetcher.state !== "idle" ? { loading: true } : {})}>
+                {`Snapshot ${data.to.replace(/\.myshopify\.com$/, "")}`}
+              </s-button>
+              <s-text color="subdued">
+                Merging the PR applies the ticked records to {data.to}. The PR edits the repo&apos;s snapshot of {data.to};
+                Snapshot refreshes it if the store changed outside a PR.
+              </s-text>
             </s-stack>
           )}
           {fetcher.data?.error && <s-banner tone="critical">{fetcher.data.error}</s-banner>}
+          {fetcher.data?.message && <s-banner tone="info">{fetcher.data.message}</s-banner>}
           {fetcher.data?.url && (
             <s-banner tone="success">
               PR raised:{" "}

@@ -1,5 +1,7 @@
-# Applies change sets to their target store when a "Promote ..." PR from the
-# compare page is merged. Reviewing and merging the PR is the approval step.
+# Applies merged edits of the repo's store snapshots (stores/<shop>/metaobjects/**)
+# to the stores. "Promote ..." PRs from the compare page edit those files; reviewing
+# and merging the PR is the approval step. "Snapshot ..." PRs only record what a
+# store already has, so applying them writes nothing.
 #
 # Setup (repository Settings):
 #   Environments → new environment "shopify-write" (optionally add required reviewers)
@@ -10,7 +12,7 @@ name: Apply store changes
 on:
   push:
     branches: [main]
-    paths: ["changes/*.json"]
+    paths: ["stores/**"]
 
 permissions:
   contents: read
@@ -27,23 +29,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0 # the push's "before" commit can be more than one commit back
 
       - uses: actions/setup-node@v4
         with:
           node-version: 24
 
       # The CLI uses only Node built-ins, so no npm install is needed.
-      - name: Apply change sets added by this merge
+      - name: Apply what this push changed in the snapshots
         env:
           SHOPIFY_API_KEY: ${{ secrets.SHOPIFY_API_KEY }}
           SHOPIFY_API_SECRET: ${{ secrets.SHOPIFY_API_SECRET }}
           STORES: ${{ vars.STORES }}
-        run: |
-          files=$(git diff --name-only --diff-filter=A HEAD~1 HEAD -- 'changes/*.json')
-          if [ -z "$files" ]; then echo "No new change sets in this merge."; exit 0; fi
-          status=0
-          for f in $files; do
-            node app/cli/sync.ts apply "$f" || status=1
-          done
-          exit $status
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: node app/cli/sync.ts apply "$BEFORE" "$AFTER"
