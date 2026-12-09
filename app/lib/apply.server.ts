@@ -384,7 +384,7 @@ async function waitForJob(shop: string, id: string) {
 
 // shortcut: uses the deprecated rule-set model (CollectionInput, collectionAddProducts/RemoveProducts), matching the
 // ruleSet the compare reads; collections with several sources need the new `sources` model, which this can't express.
-// Move both read and write to `sources` before the 2026-07 API version is retired.
+// Move both read and write to `sources` before the API version in use (2026-10) is retired.
 const collectionWriter: Writer = {
   load: (shop, item) => loadSection(shop, item.section),
   // A smart collection's products follow its rules and each store's own catalogue.

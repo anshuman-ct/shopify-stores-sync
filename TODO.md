@@ -9,7 +9,7 @@ A merged "Promote …" PR can write **metaobject entries, definitions, pages, bl
 - [x] Pages, blogs, articles, URL redirects (not yet: article images, CDN file links in HTML)
 - [x] Menus (not yet: links to metaobjects)
 - [x] Collections (incl. manual product membership, smart-collection rules; not yet: images, metafield rules, 200+ products)
-  - [ ] Move collection read/write from the deprecated `ruleSet` / `collectionAddProducts` to the `sources` model before API 2026-07 is retired
+  - [ ] Move collection read/write from the deprecated `ruleSet` / `collectionAddProducts` to the `sources` model before the API version in use (2026-10) is retired
 - [x] Shop metafields
 - [ ] Products (variants, options, media, metafields)
 - [ ] Discounts (skip app-created ones; usage counts don't carry over)

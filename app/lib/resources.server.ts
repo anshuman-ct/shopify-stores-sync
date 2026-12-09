@@ -3,7 +3,7 @@
 // Orders and customers are left out on purpose (not promotable, personal data).
 import type { Entry } from "./metaobject-diff.ts";
 import { flatten, gidsIn, storeNeutral } from "./flatten.ts";
-import { gql, paginate, resolveReferences } from "./stores.server.ts";
+import { gql, hasScope, listStores, paginate, resolveReferences } from "./stores.server.ts";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Node = Record<string, any>;
@@ -20,6 +20,8 @@ export type Resource = {
   root?: string;
   /** For data that isn't a top-level connection (shop metafields). */
   load?: (shop: string) => Promise<Node[]>;
+  /** Extra query variables, worked out per compare. */
+  variables?: () => Promise<Record<string, unknown>>;
   /** Part of the node to diff, when it's wrapped (discount nodes). */
   unwrap?: (node: Node) => unknown;
 };
@@ -119,9 +121,19 @@ const REDIRECTS = `#graphql
     }
   }`;
 
-// shortcut: discount item lists (products/variants/collections) are capped at 25 each.
+// shortcut: discount item lists (products/variants/collections) and markets are capped at 25 each, rollouts at 10.
 const DISCOUNTS = `#graphql
   fragment CompareCombines on DiscountCombinesWith { orderDiscounts productDiscounts shippingDiscounts }
+  # Eligibility. Customers are deliberately not synced: only how many, never who.
+  fragment CompareContext on DiscountContext {
+    __typename
+    ... on DiscountBuyerSelectionAll { all }
+    ... on DiscountCustomerSegments { segments { name query } }
+    ... on DiscountCustomers { customers { __typename } }
+    ... on DiscountMarkets { marketsCount markets(first: 25) { nodes { handle } } }
+  }
+  # Staged rollouts (API 2026-10+). Start/conclude timestamps are per-store events, so they're left out.
+  fragment CompareRollout on Rollout { name status trafficAllocation schedule { activateAt concludeAt } treatments { split } }
   fragment CompareItems on DiscountItems {
     ... on AllDiscountItems { allItems }
     ... on DiscountProducts {
@@ -166,7 +178,7 @@ const DISCOUNTS = `#graphql
     ... on DiscountCountryAll { allCountries }
     ... on DiscountCountries { countries includeRestOfWorld }
   }
-  query CompareDiscounts($after: String) {
+  query CompareDiscounts($after: String, $rollouts: Boolean!) {
     discountNodes(first: 25, after: $after) {
       nodes {
         discount {
@@ -174,6 +186,8 @@ const DISCOUNTS = `#graphql
           ... on DiscountCodeBasic {
             title status startsAt endsAt usageLimit appliesOncePerCustomer
             combinesWith { ...CompareCombines }
+            context { ...CompareContext }
+            rollouts(first: 10) @include(if: $rollouts) { nodes { ...CompareRollout } }
             codes(first: 10) { nodes { code } }
             customerGets { ...CompareGets }
             minimumRequirement { ...CompareMinimum }
@@ -181,6 +195,8 @@ const DISCOUNTS = `#graphql
           ... on DiscountCodeBxgy {
             title status startsAt endsAt usageLimit usesPerOrderLimit appliesOncePerCustomer
             combinesWith { ...CompareCombines }
+            context { ...CompareContext }
+            rollouts(first: 10) @include(if: $rollouts) { nodes { ...CompareRollout } }
             codes(first: 10) { nodes { code } }
             customerBuys { ...CompareBuys }
             customerGets { ...CompareGets }
@@ -188,6 +204,8 @@ const DISCOUNTS = `#graphql
           ... on DiscountCodeFreeShipping {
             title status startsAt endsAt usageLimit appliesOncePerCustomer
             combinesWith { ...CompareCombines }
+            context { ...CompareContext }
+            rollouts(first: 10) @include(if: $rollouts) { nodes { ...CompareRollout } }
             codes(first: 10) { nodes { code } }
             minimumRequirement { ...CompareMinimum }
             maximumShippingPrice { amount currencyCode }
@@ -196,24 +214,32 @@ const DISCOUNTS = `#graphql
           ... on DiscountCodeApp {
             title status startsAt endsAt usageLimit appliesOncePerCustomer
             combinesWith { ...CompareCombines }
+            context { ...CompareContext }
+            rollouts(first: 10) @include(if: $rollouts) { nodes { ...CompareRollout } }
             codes(first: 10) { nodes { code } }
             appDiscountType { functionId title }
           }
           ... on DiscountAutomaticBasic {
             title status startsAt endsAt
             combinesWith { ...CompareCombines }
+            context { ...CompareContext }
+            rollouts(first: 10) @include(if: $rollouts) { nodes { ...CompareRollout } }
             customerGets { ...CompareGets }
             minimumRequirement { ...CompareMinimum }
           }
           ... on DiscountAutomaticBxgy {
             title status startsAt endsAt usesPerOrderLimit
             combinesWith { ...CompareCombines }
+            context { ...CompareContext }
+            rollouts(first: 10) @include(if: $rollouts) { nodes { ...CompareRollout } }
             customerBuys { ...CompareBuys }
             customerGets { ...CompareGets }
           }
           ... on DiscountAutomaticFreeShipping {
             title status startsAt endsAt
             combinesWith { ...CompareCombines }
+            context { ...CompareContext }
+            rollouts(first: 10) @include(if: $rollouts) { nodes { ...CompareRollout } }
             minimumRequirement { ...CompareMinimum }
             maximumShippingPrice { amount currencyCode }
             destinationSelection { ...CompareDestination }
@@ -221,6 +247,8 @@ const DISCOUNTS = `#graphql
           ... on DiscountAutomaticApp {
             title status startsAt endsAt
             combinesWith { ...CompareCombines }
+            context { ...CompareContext }
+            rollouts(first: 10) @include(if: $rollouts) { nodes { ...CompareRollout } }
             appDiscountType { functionId title }
           }
         }
@@ -286,6 +314,8 @@ export const RESOURCES: Resource[] = [
     root: "discountNodes",
     key: (n) => n.discount?.codes?.nodes?.[0]?.code ?? n.discount?.title,
     unwrap: (n) => n.discount,
+    // Rollouts need read_rollouts; read them only once every store has it, so both sides of a compare match.
+    variables: async () => ({ rollouts: (await Promise.all(listStores().map((s) => hasScope(s, "read_rollouts")))).every(Boolean) }),
   },
   {
     id: "shop-metafields",
@@ -298,7 +328,7 @@ export const RESOURCES: Resource[] = [
 ];
 
 export async function fetchResource(shop: string, r: Resource): Promise<Entry[]> {
-  const nodes = r.load ? await r.load(shop) : await paginate<Node>(shop, r.query!, {}, r.root!);
+  const nodes = r.load ? await r.load(shop) : await paginate<Node>(shop, r.query!, (await r.variables?.()) ?? {}, r.root!);
   const raw = nodes.map((n) => ({ key: r.key(n) || null, fields: flatten(r.unwrap ? r.unwrap(n) : n) }));
   const labels = await resolveReferences(shop, raw.flatMap((e) => gidsIn(e.fields)));
   return raw.map((e) => ({ key: e.key, handle: e.key ?? "", fields: storeNeutral(e.fields, labels, shop) }));

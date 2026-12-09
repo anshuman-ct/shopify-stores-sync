@@ -1,6 +1,6 @@
 // Plain constant (not imported from shopify.server.ts) so the CLI can run without the app.
 // Keep in step with ApiVersion in shopify.server.ts.
-const API_VERSION = "2026-07";
+const API_VERSION = "2026-10";
 import type { Entry } from "./metaobject-diff.ts";
 import type { MetafieldDefinitionNode, MetaobjectDefinitionNode } from "./definitions.ts";
 
