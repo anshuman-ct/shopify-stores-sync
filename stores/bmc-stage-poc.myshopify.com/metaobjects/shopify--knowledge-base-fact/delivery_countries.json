@@ -8,7 +8,7 @@
     "external_id": "delivery_countries",
     "published": "true",
     "references": null,
-    "source": "manual",
+    "source": "admin",
     "suggested_references": null,
     "suggested_value_boolean": null,
     "suggested_value_number": null,
