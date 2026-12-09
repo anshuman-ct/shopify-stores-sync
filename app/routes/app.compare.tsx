@@ -16,7 +16,7 @@ import { diffEntries, type Entry, type EntryDiff, type StoreDiff } from "../lib/
 import { buildItem, renderPlan, type ChangeItem, type ChangeSet } from "../lib/changeset";
 import { APPLY_SUPPORTED, loadSection, sectionMeta } from "../lib/apply.server";
 import { openPullRequest, readFile, readTree } from "../lib/github.server";
-import { parseSnapshot, sameRecord, serializeSnapshot, snapshotPath, toRecord, type Snapshot } from "../lib/snapshot";
+import { parseSnapshot, sameRecord, serializeSnapshot, snapshotPath, toRecord, type Snapshot, type SnapshotRecord } from "../lib/snapshot";
 
 // "Pull request" view: what would change in the "to" store (main) if the "from"
 // store (develop) were merged into it. Ticked records can be raised as a GitHub PR that
@@ -184,7 +184,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const load = (shop: string, id: string) => loadSection(shop, id, { keyField: keyFieldOf(id), ownerTypes });
 
     if (form.get("intent") === "snapshot") {
-      const sections = ["definitions", ...[...toTypes.keys()].map((t) => `metaobject:${t}`), ...RESOURCES.map((r) => r.id)].filter(APPLY_SUPPORTED);
+      // Everything the page compares, including sections a merge can't apply yet: those are recorded only.
+      const sections = ["definitions", ...[...toTypes.keys()].map((t) => `metaobject:${t}`), ...RESOURCES.map((r) => r.id)];
       const snapshot: Snapshot = {};
       const notes: string[] = [];
       for (const id of sections) {
@@ -194,7 +195,12 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           if (current[id]) snapshot[id] = current[id];
           continue;
         }
-        const records = Object.fromEntries((await load(to, id)).filter((e) => e.key).map((e) => [e.key!, toRecord(matchedOn, e)]));
+        const records: Record<string, SnapshotRecord> = {};
+        for (const e of await load(to, id)) {
+          if (!e.key) continue;
+          if (records[e.key]) notes.push(`${label}: more than one record is keyed "${e.key}"; only the last is kept`);
+          records[e.key] = toRecord(matchedOn, e);
+        }
         if (Object.keys(records).length) snapshot[id] = records;
       }
       const changed = [...new Set([...Object.keys(current), ...Object.keys(snapshot)])].flatMap((id) =>
@@ -210,8 +216,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         files: { [snapshotPath(to)]: serializeSnapshot(snapshot), ...Object.fromEntries(legacy.map((p) => [p, null])) },
         title: `Snapshot ${shortName(to)}: ${changed} record(s) changed`,
         body: [
-          `Records ${to} as it is now in \`${snapshotPath(to)}\`, so promotion PRs diff against the real store. Merging this writes nothing to the store: every record already matches.`,
-          ...(notes.length ? ["", "Not read this time:", ...notes.map((n) => `- ${n}`)] : []),
+          `Records ${to} as it is now in \`${snapshotPath(to)}\`, so promotion PRs diff against the real store. Merging this writes nothing to the store: every record already matches. Sections a merge can't apply yet are recorded only.`,
+          ...(notes.length ? ["", "Notes:", ...notes.map((n) => `- ${n}`)] : []),
         ].join("\n"),
       });
       return { url, error: null, message: null };

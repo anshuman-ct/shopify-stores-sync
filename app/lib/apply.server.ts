@@ -8,9 +8,9 @@ import { RESOURCES, fetchResource } from "./resources.server.ts";
 import { sameFields, type ChangeItem, type ChangeSet } from "./changeset.ts";
 import { HANDLE_FIELD, type Entry } from "./metaobject-diff.ts";
 
-export type Outcome = "applied" | "would apply" | "in sync" | "skipped" | "failed";
+export type Outcome = "applied" | "would apply" | "in sync" | "recorded" | "skipped" | "failed";
 /** Outcomes that don't need anyone's attention. */
-export const OK_OUTCOMES: Outcome[] = ["applied", "would apply", "in sync"];
+export const OK_OUTCOMES: Outcome[] = ["applied", "would apply", "in sync", "recorded"];
 export type ItemResult = { item: ChangeItem; outcome: Outcome; detail: string };
 
 /** Label, key description and read scope of a compare-page section. */
@@ -425,7 +425,8 @@ export async function applyChangeSet(cs: ChangeSet, { dryRun = false } = {}): Pr
   const results: ItemResult[] = [];
   for (const item of [...cs.items].sort((a, b) => order(a) - order(b))) {
     if (!APPLY_SUPPORTED(item.section)) {
-      results.push({ item, outcome: "skipped", detail: `applying ${item.label} isn't supported yet` });
+      // Tracked in the snapshot for history and diffs; there's no writer for it yet.
+      results.push({ item, outcome: "recorded", detail: `in the snapshot only; applying ${item.label} isn't supported yet` });
       continue;
     }
     try {
@@ -438,7 +439,7 @@ export async function applyChangeSet(cs: ChangeSet, { dryRun = false } = {}): Pr
 }
 
 export function renderReport(cs: ChangeSet, results: ItemResult[], dryRun: boolean): string {
-  const icon: Record<Outcome, string> = { applied: "✅", "would apply": "🔍", "in sync": "➖", skipped: "⏭️", failed: "❌" };
+  const icon: Record<Outcome, string> = { applied: "✅", "would apply": "🔍", "in sync": "➖", recorded: "📝", skipped: "⏭️", failed: "❌" };
   return [
     `## ${dryRun ? "Dry run of" : "Applied"} \`${cs.id}\` → \`${cs.to}\``,
     "",
