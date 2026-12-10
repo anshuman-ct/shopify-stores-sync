@@ -2,7 +2,7 @@
 
 ## Next phase: apply the remaining data types on merge
 
-A merged "Promote …" PR can write **metaobject entries, definitions, pages, blogs, articles, URL redirects, shop metafields, menus and collections**. Products and discounts are recorded in the snapshot only. Extend `app/lib/apply.server.ts`
+A merged "Promote …" PR can write **metaobject entries, definitions, pages, blogs, articles, URL redirects, shop metafields, menus and collections**. Products, discounts, orders and customers are recorded in the snapshot only (orders and customers are never applied: they aren't promotable). Extend `app/lib/apply.server.ts`
 (and `APPLY_SUPPORTED`) so the other sections on the compare page can be ticked and applied, in this order:
 
 - [x] Definitions (metaobject definitions, metafield definitions incl. pinned/unpinned)

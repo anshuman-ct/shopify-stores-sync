@@ -9,7 +9,7 @@ embedded = true
 # Learn more at https://shopify.dev/docs/apps/tools/cli/configuration#access_scopes
 # write_*: what a merged PR applies. Content = pages, blogs, articles; navigation = URL redirects;
 # products/discounts = metafield definitions owned by those resources.
-scopes = "read_metaobjects,write_metaobjects,read_metaobject_definitions,write_metaobject_definitions,read_products,write_products,read_content,write_content,read_online_store_navigation,write_online_store_navigation,read_discounts,write_discounts,read_rollouts"
+scopes = "read_metaobjects,write_metaobjects,read_metaobject_definitions,write_metaobject_definitions,read_products,write_products,read_content,write_content,read_online_store_navigation,write_online_store_navigation,read_discounts,write_discounts,read_rollouts,read_orders,read_customers,read_publications,read_purchase_options"
 optional_scopes = [ ]
 use_legacy_install_flow = false
 

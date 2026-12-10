@@ -2,7 +2,7 @@
 // lines that diffEntries can compare, without knowing the record's shape.
 // Pure, so it can be unit-tested.
 
-// Store-specific or noisy values that would make every store look different.
+// Store-specific or noisy values that would make every store look different; snapshots keep them as details.
 const SKIPPED_KEYS = new Set(["id", "legacyResourceId", "createdAt", "updatedAt", "publishedAt"]);
 
 /** Natural key of an element in a list, so list items pair up by identity, not position. */
@@ -16,11 +16,12 @@ function elementKey(item: Record<string, unknown>, index: number): string {
 
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 
-export function flatten(value: unknown, prefix = "", out: Record<string, string | null> = {}) {
+/** `skipped`: keys left out; pass an empty set to keep everything (a store's own details). */
+export function flatten(value: unknown, prefix = "", out: Record<string, string | null> = {}, skipped: Set<string> = SKIPPED_KEYS) {
   // Connections ({ nodes: [...] } / { edges: [{ node }] }) are just lists.
-  if (isObject(value) && Array.isArray(value.nodes)) return flatten(value.nodes, prefix, out);
+  if (isObject(value) && Array.isArray(value.nodes)) return flatten(value.nodes, prefix, out, skipped);
   if (isObject(value) && Array.isArray(value.edges)) {
-    return flatten((value.edges as { node: unknown }[]).map((e) => e.node), prefix, out);
+    return flatten((value.edges as { node: unknown }[]).map((e) => e.node), prefix, out, skipped);
   }
 
   if (Array.isArray(value)) {
@@ -34,14 +35,14 @@ export function flatten(value: unknown, prefix = "", out: Record<string, string 
       const n = (seen.get(key) ?? 0) + 1;
       seen.set(key, n);
       if (n > 1) key = `${key}#${n}`; // duplicate natural keys stay visible instead of overwriting
-      flatten(item, prefix ? `${prefix}[${key}]` : `[${key}]`, out);
+      flatten(item, prefix ? `${prefix}[${key}]` : `[${key}]`, out, skipped);
     });
     return out;
   }
 
   if (isObject(value)) {
     for (const [k, v] of Object.entries(value)) {
-      if (!SKIPPED_KEYS.has(k)) flatten(v, prefix ? `${prefix}.${k}` : k, out);
+      if (!skipped.has(k)) flatten(v, prefix ? `${prefix}.${k}` : k, out, skipped);
     }
     return out;
   }
