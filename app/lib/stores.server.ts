@@ -2,6 +2,7 @@
 // Keep in step with ApiVersion in shopify.server.ts.
 const API_VERSION = "2026-10";
 import type { Entry } from "./metaobject-diff.ts";
+import { flatten } from "./flatten.ts";
 import type { MetafieldDefinitionNode, MetaobjectDefinitionNode } from "./definitions.ts";
 
 // Talks to the stores in STORES directly with the client credentials grant
@@ -100,7 +101,8 @@ const ENTRIES_QUERY = `#graphql
   query CompareEntries($type: String!, $after: String) {
     metaobjects(type: $type, first: 100, after: $after) {
       nodes {
-        handle
+        id handle displayName createdAt updatedAt
+        capabilities { publishable { status } onlineStore { templateSuffix } }
         fields { key type value }
       }
       pageInfo { hasNextPage endCursor }
@@ -174,6 +176,10 @@ const METAOBJECT_DEFINITIONS_QUERY = `#graphql
     metaobjectDefinitions(first: 50, after: $after) {
       nodes {
         id
+        createdAt
+        updatedAt
+        metaobjectsCount
+        hasThumbnailField
         type
         name
         description
@@ -202,6 +208,10 @@ const METAFIELD_DEFINITIONS_QUERY = `#graphql
   query CompareMetafieldDefinitions($ownerType: MetafieldOwnerType!, $after: String) {
     metafieldDefinitions(ownerType: $ownerType, first: 100, after: $after) {
       nodes {
+        id
+        metafieldsCount
+        validationStatus
+        useAsCollectionCondition
         namespace
         key
         name
@@ -223,7 +233,7 @@ const METAFIELD_DEFINITIONS_QUERY = `#graphql
 
 // Owner type → scope needed to see its metafield definitions. Without the scope Shopify
 // returns an empty list (not an error), which would look like "all definitions removed".
-// Orders, draft orders and customers are left out on purpose.
+// Draft orders are left out: they aren't snapshotted.
 export const METAFIELD_OWNER_SCOPES: Record<string, string | null> = {
   SHOP: null,
   PRODUCT: "read_products",
@@ -233,6 +243,8 @@ export const METAFIELD_OWNER_SCOPES: Record<string, string | null> = {
   BLOG: "read_content",
   ARTICLE: "read_content",
   DISCOUNT: "read_discounts",
+  ORDER: "read_orders",
+  CUSTOMER: "read_customers",
 };
 
 /** All metaobject definitions, plus metafield definitions for the given owner types. */
@@ -248,14 +260,16 @@ export async function fetchDefinitions(shop: string, ownerTypes: string[]) {
 
 /** Every entry of a metaobject type in one store, keyed by `keyField`, or by handle when no key field is given. */
 export async function fetchEntries(shop: string, type: string, keyField?: string): Promise<Entry[]> {
-  const raw = await paginate<{ handle: string; fields: RawField[] }>(shop, ENTRIES_QUERY, { type }, "metaobjects");
+  const raw = await paginate<{ handle: string; fields: RawField[] } & Record<string, unknown>>(shop, ENTRIES_QUERY, { type }, "metaobjects");
 
   const labels = await resolveReferences(shop, raw.flatMap((e) => e.fields.flatMap(referencedIds)));
 
   return raw.map((entry) => {
     const fields: Record<string, string | null> = {};
     const fieldTypes: Record<string, string> = {};
-    for (const field of entry.fields) {
+    const { fields: rawFields, handle, ...own } = entry;
+    const details = flatten(own, "", {}, new Set());
+    for (const field of rawFields) {
       fieldTypes[field.key] = field.type;
       const ids = referencedIds(field);
       fields[field.key] = !ids.length
@@ -263,7 +277,8 @@ export async function fetchEntries(shop: string, type: string, keyField?: string
         : field.type.startsWith("list.")
           ? JSON.stringify(ids.map((id) => labels.get(id) ?? id))
           : (labels.get(ids[0]) ?? ids[0]);
+      if (fields[field.key] !== field.value) details[`field.${field.key}`] = field.value; // the raw IDs behind a reference
     }
-    return { key: (keyField ? fields[keyField] : entry.handle) || null, handle: entry.handle, fields, fieldTypes };
+    return { key: (keyField ? fields[keyField] : handle) || null, handle, fields, fieldTypes, details };
   });
 }

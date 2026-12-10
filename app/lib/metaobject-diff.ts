@@ -9,6 +9,8 @@ export type Entry = {
   fields: Record<string, string | null>;
   /** Shopify field type per field (metaobjects only), so apply knows which values are references. */
   fieldTypes?: Record<string, string>;
+  /** What `fields` leaves out or rewrites, as the store has it (IDs, timestamps, raw references, full URLs). Never diffed. */
+  details?: Record<string, string | null>;
 };
 
 export type FieldChange = { field: string; before: string | null; after: string | null };

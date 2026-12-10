@@ -6,7 +6,7 @@ import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import { OK_OUTCOMES, applyChangeSet, renderReport, sectionMeta } from "../lib/apply.server.ts";
 import { buildItem, type ChangeItem } from "../lib/changeset.ts";
-import { SNAPSHOT_FILE, parseSnapshot, sameRecord, toEntry, type Snapshot } from "../lib/snapshot.ts";
+import { SNAPSHOT_FILE, parseSnapshot, sameRecord, toEntry, withoutDetails, type Snapshot } from "../lib/snapshot.ts";
 
 const [command, before, after, ...flags] = process.argv.slice(2);
 const isRef = (r?: string) => !!r && /^[\w./~^-]+$/.test(r) && !r.startsWith("-");
@@ -40,7 +40,7 @@ for (let i = 0; i < parts.length; i += 2) {
     for (const [section, records] of Object.entries(head)) {
       for (const [key, record] of Object.entries(records)) {
         const old = base[section]?.[key];
-        if (sameRecord(old, record)) continue;
+        if (sameRecord(withoutDetails(old), withoutDetails(record))) continue; // IDs and timestamps alone aren't a change to apply
         const item = buildItem(section, sectionMeta(section).label, record.matchedOn, old && toEntry(key, old), toEntry(key, record));
         if (typeof item === "string") notes.push(`${section} · ${key}: ${item}`);
         else items.push(item);

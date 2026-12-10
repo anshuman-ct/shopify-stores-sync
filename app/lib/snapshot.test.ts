@@ -1,7 +1,8 @@
 // Run: node --test app/lib/*.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SNAPSHOT_FILE, parseSnapshot, sameRecord, serializeSnapshot, snapshotPath, toEntry, toRecord } from "./snapshot.ts";
+import { SNAPSHOT_FILE, detailsOf, parseSnapshot, sameRecord, serializeSnapshot, snapshotPath, toEntry, toRecord, withoutDetails } from "./snapshot.ts";
+import { flatten, storeNeutral } from "./flatten.ts";
 
 const page = (fields: Record<string, string | null>) => toRecord("handle", { key: "about", handle: "about", fields });
 
@@ -35,4 +36,19 @@ test("one file per store", () => {
 test("parseSnapshot rejects files that aren't snapshots", () => {
   assert.throws(() => parseSnapshot('{"pages":{"about":{"handle":"about"}}}'), /not a store snapshot/);
   assert.throws(() => parseSnapshot("[]"), /not a store snapshot/);
+});
+
+test("details keep what fields drop or rewrite, and promotion ignores them", () => {
+  const node = { id: "gid://shopify/Page/7", createdAt: "2026-01-01T00:00:00Z", title: "About", related: "gid://shopify/Product/9" };
+  const fields = storeNeutral(flatten(node), new Map([["gid://shopify/Product/9", "Product:board"]]), "a.myshopify.com");
+  const details = detailsOf(flatten(node, "", {}, new Set()), fields);
+  assert.deepEqual(fields, { title: "About", related: "Product:board" });
+  assert.deepEqual(details, { id: "gid://shopify/Page/7", createdAt: "2026-01-01T00:00:00Z", related: "gid://shopify/Product/9" });
+
+  const record = toRecord("handle", { key: "about", handle: "about", fields, details });
+  assert.deepEqual(toEntry("about", record).details, details);
+  const touched = { ...record, details: { ...details, createdAt: "2026-02-02T00:00:00Z" } };
+  assert.equal(sameRecord(record, touched), false); // a snapshot refreshes them
+  assert.equal(sameRecord(withoutDetails(record), withoutDetails(touched)), true); // the stale check doesn't care
+  assert.equal("details" in toRecord("handle", { key: "x", handle: "x", fields, details: {} }), false);
 });

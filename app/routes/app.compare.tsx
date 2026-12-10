@@ -16,7 +16,7 @@ import { diffEntries, type Entry, type EntryDiff, type StoreDiff } from "../lib/
 import { buildItem, renderPlan, type ChangeItem, type ChangeSet } from "../lib/changeset";
 import { APPLY_SUPPORTED, loadSection, sectionMeta } from "../lib/apply.server";
 import { openPullRequest, readFile, readTree } from "../lib/github.server";
-import { parseSnapshot, sameRecord, serializeSnapshot, snapshotPath, toRecord, type Snapshot, type SnapshotRecord } from "../lib/snapshot";
+import { parseSnapshot, sameRecord, serializeSnapshot, snapshotPath, toRecord, withoutDetails, type Snapshot, type SnapshotRecord } from "../lib/snapshot";
 
 // "Pull request" view: what would change in the "to" store (main) if the "from"
 // store (develop) were merged into it. Ticked records can be raised as a GitHub PR that
@@ -255,7 +255,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
     // The PR diff is only honest if the repo's records are what the store has now.
     if (!snapshotText) throw new Error(`There's no snapshot of ${to} in the repo yet. Press "Snapshot ${shortName(to)}", merge that PR, then raise this one.`);
-    const stale = items.filter((i) => !sameRecord(current[i.section]?.[i.key], i.before ? toRecord(i.matchedOn, i.before) : undefined));
+    const stale = items.filter((i) => !sameRecord(withoutDetails(current[i.section]?.[i.key]), withoutDetails(i.before ? toRecord(i.matchedOn, i.before) : undefined)));
     if (stale.length) {
       throw new Error(
         `The repo's snapshot of ${to} doesn't match the store for ${stale.map((i) => i.key).join(", ")}. ` +
@@ -265,9 +265,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
     const id = prId(`${shortName(from)}-to-${shortName(to)}`);
     const changeSet: ChangeSet = { version: 1, id, createdAt: new Date().toISOString(), from, to, items, skipped };
+    // Promoted records keep the target's own details (IDs, timestamps); the next snapshot refreshes them.
     const url = await openPullRequest({
       branch: `sync/${id}`,
-      files: { [snapshotPath(to)]: serializeSnapshot(items.reduce((snap, i) => ({ ...snap, [i.section]: { ...snap[i.section], [i.key]: toRecord(i.matchedOn, i.after) } }), current)) },
+      files: { [snapshotPath(to)]: serializeSnapshot(items.reduce((snap, i) => ({ ...snap, [i.section]: { ...snap[i.section], [i.key]: { ...toRecord(i.matchedOn, i.after), details: current[i.section]?.[i.key]?.details } } }), current)) },
       title: `Promote ${items.length} record(s): ${shortName(from)} → ${shortName(to)}`,
       body: renderPlan(changeSet),
     });

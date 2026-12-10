@@ -8,6 +8,10 @@ type Validation = { name: string; value: string | null };
 
 export type MetaobjectDefinitionNode = {
   id: string;
+  createdAt?: string;
+  updatedAt?: string;
+  metaobjectsCount?: number;
+  hasThumbnailField?: boolean;
   type: string;
   name: string;
   description: string | null;
@@ -25,6 +29,10 @@ export type MetaobjectDefinitionNode = {
 };
 
 export type MetafieldDefinitionNode = {
+  id?: string;
+  metafieldsCount?: number;
+  validationStatus?: string;
+  useAsCollectionCondition?: boolean;
   namespace: string;
   key: string;
   name: string;
@@ -44,6 +52,10 @@ function mapDefinitionIds(value: string | null, idToType: Map<string, string>) {
     (gid) => `MetaobjectDefinition:${idToType.get(gid) ?? gid}`,
   ) ?? null;
 }
+
+/** The store's own values for a definition (IDs, counts, timestamps): kept in the snapshot, never compared. */
+const own = (values: Record<string, unknown>) =>
+  Object.fromEntries(Object.entries(values).filter(([, v]) => v !== undefined).map(([k, v]) => [k, v === null ? null : String(v)]));
 
 function addCommon(
   fields: Record<string, string | null>,
@@ -71,6 +83,7 @@ export function definitionEntries(
       fieldOrder: JSON.stringify(d.fieldDefinitions.map((f) => f.key)),
     };
     addCommon(fields, d.access, d.capabilities);
+    const details = own({ id: d.id, createdAt: d.createdAt, updatedAt: d.updatedAt, metaobjectsCount: d.metaobjectsCount, hasThumbnailField: d.hasThumbnailField });
     for (const f of d.fieldDefinitions) {
       fields[`field.${f.key}.name`] = f.name;
       fields[`field.${f.key}.description`] = f.description;
@@ -78,10 +91,11 @@ export function definitionEntries(
       fields[`field.${f.key}.required`] = String(f.required);
       for (const v of f.validations) {
         fields[`field.${f.key}.validation.${v.name}`] = mapDefinitionIds(v.value, idToType);
+        if (fields[`field.${f.key}.validation.${v.name}`] !== v.value) details[`field.${f.key}.validation.${v.name}`] = v.value;
       }
     }
     const key = `metaobject definition · ${d.type}`;
-    entries.push({ key, handle: key, fields });
+    entries.push({ key, handle: key, fields, details });
   }
 
   for (const d of metafields) {
@@ -93,9 +107,19 @@ export function definitionEntries(
       pinned: String(d.pinnedPosition != null),
     };
     addCommon(fields, d.access, d.capabilities);
-    for (const v of d.validations) fields[`validation.${v.name}`] = mapDefinitionIds(v.value, idToType);
+    const details = own({
+      id: d.id,
+      pinnedPosition: d.pinnedPosition,
+      metafieldsCount: d.metafieldsCount,
+      validationStatus: d.validationStatus,
+      useAsCollectionCondition: d.useAsCollectionCondition,
+    });
+    for (const v of d.validations) {
+      fields[`validation.${v.name}`] = mapDefinitionIds(v.value, idToType);
+      if (fields[`validation.${v.name}`] !== v.value) details[`validation.${v.name}`] = v.value;
+    }
     const key = `metafield definition · ${d.ownerType} · ${d.namespace}.${d.key}`;
-    entries.push({ key, handle: key, fields });
+    entries.push({ key, handle: key, fields, details });
   }
 
   return entries;
