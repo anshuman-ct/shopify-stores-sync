@@ -944,9 +944,8 @@ const CUSTOMERS = `#graphql
           marketingUnsubscribeUrl @include(if: $customerEdit) openTrackingUrl @include(if: $customerEdit)
           sourceLocation ${LOCATION_REF}
         }
-        # marketingState, marketingOptInLevel and marketingUpdatedAt are deprecated here, but apply copies consent from them.
         defaultPhoneNumber {
-          phoneNumber marketingState marketingOptInLevel marketingUpdatedAt
+          phoneNumber
           smsMarketingConsent { ${CONSENT} }
           whatsAppMarketingConsent { ${CONSENT} }
         }

@@ -11,7 +11,7 @@ A merged "Promote …" PR can write **metaobject entries, definitions, pages, bl
 - [x] Shop metafields
 - [x] Products: options, variants, prices, SKUs, inventory item settings, category, SEO, metafields (not yet: media, variant images, swatches, stock levels, sales-channel publishing, bundles, combined listings, selling plans)
 - [x] Discounts: code and automatic basic / BXGY / free shipping (not yet: app discounts, customer/segment/market eligibility, several codes, rollouts, removing a minimum requirement; usage counts start at zero)
-- [x] Customers: details, tags, tax, marketing consent, metafields, addresses on create (not yet: address changes on an existing customer)
+- [x] Customers: details, tags, tax, multipass identifier, email/SMS/WhatsApp marketing consent, data sale opt-out, metafields, addresses created and updated on new and existing customers (not yet: payment methods, store credit, subscriptions; removed addresses are refused)
 - [x] Orders: created with line items, prices, taxes, shipping, transactions, discount code, addresses, no emails, stock untouched (not yet: refunds, cancellations, fulfillment tracking)
 - [ ] Media: carry the source store's file URLs in the PR (promoted records keep the target's details), then upload them with `originalSource`
 

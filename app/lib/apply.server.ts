@@ -900,23 +900,54 @@ const discountWriter: Writer = {
 
 // ---- Customers ----
 
-// What apply writes, and so what it checks: the rest of a customer (orders, events, statistics, tokens, ...) is Shopify's.
+// What apply writes, and so what it checks: the rest of a customer (orders, events, statistics, tokens, ...) is Shopify's,
+// and payment methods, store credit and subscriptions don't move between stores.
 const ADDRESS_WRITTEN = "(firstName|lastName|company|address1|address2|city|provinceCode|zip|countryCodeV2|phone)$";
 export const CUSTOMER_WRITTEN = new RegExp(
   [
-    "^(firstName|lastName|note|tags|locale|taxExempt|taxExemptions)$",
+    "^(firstName|lastName|note|tags|locale|taxExempt|taxExemptions|multipassIdentifier|dataSaleOptOut)$",
     "^(defaultEmailAddress\\.emailAddress|defaultPhoneNumber\\.phoneNumber)$",
-    "^(defaultEmailAddress|defaultPhoneNumber)\\.(marketingState|marketingOptInLevel|marketingUpdatedAt)$",
+    "^defaultEmailAddress\\.(marketingState|marketingOptInLevel|marketingUpdatedAt)$",
+    "^defaultPhoneNumber\\.(smsMarketingConsent|whatsAppMarketingConsent)\\.(state|optInLevel|updatedAt)$",
     `^(addressesV2\\[.+?\\]|defaultAddress)\\.${ADDRESS_WRITTEN}`,
     "^metafields\\[",
   ].join("|"),
 );
 
-/** Marketing consent to copy. NOT_SUBSCRIBED is the default, and the other states only Shopify sets. */
-function consent(f: Fields, p: string) {
-  const state = f[`${p}.marketingState`];
-  if (state !== "SUBSCRIBED" && state !== "UNSUBSCRIBED") return undefined;
-  return { marketingState: state, marketingOptInLevel: f[`${p}.marketingOptInLevel`] ?? undefined, consentUpdatedAt: f[`${p}.marketingUpdatedAt`] ?? undefined };
+// Consent states apply can set; the rest (never or not subscribed, redacted, invalid) only Shopify sets.
+const SETTABLE_CONSENT = new Set(["SUBSCRIBED", "UNSUBSCRIBED", "PENDING"]);
+const SMS = "defaultPhoneNumber.smsMarketingConsent";
+const WHATSAPP = "defaultPhoneNumber.whatsAppMarketingConsent";
+
+/** CustomerEmailMarketingConsentInput, CustomerSmsMarketingConsentInput and CustomerMarketingConsentInput (WhatsApp), when settable. */
+export function consentInputs(f: Fields) {
+  const at = (p: string, k: string) => f[`${p}.${k}`] ?? undefined;
+  const settable = (state: string | null | undefined) => !!state && SETTABLE_CONSENT.has(state);
+  return {
+    email: settable(f["defaultEmailAddress.marketingState"])
+      ? {
+          marketingState: f["defaultEmailAddress.marketingState"],
+          marketingOptInLevel: at("defaultEmailAddress", "marketingOptInLevel"),
+          consentUpdatedAt: at("defaultEmailAddress", "marketingUpdatedAt"),
+        }
+      : undefined,
+    sms: settable(f[`${SMS}.state`])
+      ? { marketingState: f[`${SMS}.state`], marketingOptInLevel: at(SMS, "optInLevel"), consentUpdatedAt: at(SMS, "updatedAt") }
+      : undefined,
+    whatsApp: settable(f[`${WHATSAPP}.state`])
+      ? { state: f[`${WHATSAPP}.state`], optInLevel: at(WHATSAPP, "optInLevel"), updatedAt: at(WHATSAPP, "updatedAt") }
+      : undefined,
+  };
+}
+
+/** The customer's addresses as MailingAddressInputs, by snapshot key (the person's name, or a position). */
+export function addressesOf(f: Fields): Map<string, NonNullable<ReturnType<typeof mailingAddress>>> {
+  const out = new Map<string, NonNullable<ReturnType<typeof mailingAddress>>>();
+  for (const k of itemKeys(f, "addressesV2")) {
+    const a = mailingAddress(f, `addressesV2[${k}]`);
+    if (a) out.set(k, a);
+  }
+  return out;
 }
 
 async function customerId(shop: string, f: Fields): Promise<string> {
@@ -929,59 +960,83 @@ async function customerId(shop: string, f: Fields): Promise<string> {
   return d.c.id;
 }
 
+const ADDRESS_CREATE = `mutation($c: ID!, $a: MailingAddressInput!, $d: Boolean) { r: customerAddressCreate(customerId: $c, address: $a, setAsDefault: $d) { address { id } userErrors { field message } } }`;
+const ADDRESS_UPDATE = `mutation($c: ID!, $id: ID!, $a: MailingAddressInput!, $d: Boolean) { r: customerAddressUpdate(customerId: $c, addressId: $id, address: $a, setAsDefault: $d) { userErrors { field message } } }`;
+
 const customerWriter: Writer = {
   load: (shop, item) => loadSection(shop, item.section),
   derived: (field) => !CUSTOMER_WRITTEN.test(field),
   async write(shop, item, current, dryRun) {
     const f = item.after.fields;
+    const email = f["defaultEmailAddress.emailAddress"];
     const input = {
       firstName: f.firstName,
       lastName: f.lastName,
-      email: f["defaultEmailAddress.emailAddress"],
+      email,
       phone: f["defaultPhoneNumber.phoneNumber"],
       note: f.note,
       tags: list(f.tags),
       locale: f.locale ?? undefined,
       taxExempt: bool(f.taxExempt),
       taxExemptions: list(f.taxExemptions),
+      multipassIdentifier: f.multipassIdentifier,
       metafields: await metafieldInputs(shop, item),
     };
-    const [email, sms] = [consent(f, "defaultEmailAddress"), consent(f, "defaultPhoneNumber")];
+    const consent = consentInputs(f);
     const changed = changedFields(item).filter((k) => CUSTOMER_WRITTEN.test(k));
+    const optOut = f.dataSaleOptOut === "true" && current?.fields.dataSaleOptOut !== "true";
+    if (current?.fields.dataSaleOptOut === "true" && f.dataSaleOptOut !== "true") throw new Error("Shopify can't undo a customer's data sale opt-out");
+    if (optOut && !email) throw new Error("a data sale opt-out needs the customer's email");
 
-    if (current) {
-      // shortcut: matching addresses across stores needs a content key; edit an existing customer's addresses in admin.
-      if (changed.some((k) => /^(addressesV2|defaultAddress)\b/.test(k))) throw new Error("address changes on an existing customer can't be applied yet");
-      const id = await customerId(shop, current.fields);
-      if (!dryRun) {
+    // Addresses pair by key; an address the target has but the PR doesn't stays (deletes are never applied).
+    const want = addressesOf(f);
+    const had = current ? addressesOf(current.fields) : new Map();
+    const removed = [...had.keys()].filter((k) => !want.has(k));
+    if (removed.length) throw new Error(`removing address ${removed.join(", ")} isn't applied (deletes are never applied)`);
+    const targetId = (k: string) => {
+      const id = current?.details?.[`addressesV2[${k}].id`];
+      if (!id) throw new Error(`${shop}'s address ${k} has no ID in its record; take a new snapshot and raise the PR again`);
+      return id;
+    };
+    const main = JSON.stringify(mailingAddress(f, "defaultAddress") ?? null);
+    const updates = [...want].filter(([k, a]) => had.has(k) && JSON.stringify(had.get(k)) !== JSON.stringify(a)).map(([k, a]) => ({ k, a, id: targetId(k) }));
+    const creates = [...want].filter(([k]) => !had.has(k)).map(([k, a]) => ({ k, a }));
+    // An address that stays as it is but becomes the default.
+    const unchangedDefault = [...want].find(([k, a]) => had.has(k) && JSON.stringify(had.get(k)) === JSON.stringify(a) && JSON.stringify(a) === main);
+    const defaultMoves = current && unchangedDefault && changed.some((k) => k.startsWith("defaultAddress.")) ? targetId(unchangedDefault[0]) : undefined;
+
+    if (!dryRun) {
+      const id = current
+        ? await customerId(shop, current.fields)
+        : (
+            await mutate<{ customer: { id: string } }>(shop, `mutation($input: CustomerInput!) { r: customerCreate(input: $input) { customer { id } userErrors { field message } } }`, {
+              input: { ...input, emailMarketingConsent: consent.email, smsMarketingConsent: consent.sms, whatsAppMarketingConsent: consent.whatsApp },
+            })
+          ).customer.id;
+      if (current) {
         await mutate(shop, `mutation($input: CustomerInput!) { r: customerUpdate(input: $input) { userErrors { field message } } }`, { input: { ...input, id } });
-        if (email && changed.some((k) => k.startsWith("defaultEmailAddress.marketing"))) {
+        const touched = (p: string) => changed.some((k) => k.startsWith(p));
+        if (consent.email && touched("defaultEmailAddress.marketing")) {
           await mutate(shop, `mutation($input: CustomerEmailMarketingConsentUpdateInput!) { r: customerEmailMarketingConsentUpdate(input: $input) { userErrors { field message } } }`, {
-            input: { customerId: id, emailMarketingConsent: email },
+            input: { customerId: id, emailMarketingConsent: consent.email },
           });
         }
-        if (sms && changed.some((k) => k.startsWith("defaultPhoneNumber.marketing"))) {
+        if (consent.sms && touched(SMS)) {
           await mutate(shop, `mutation($input: CustomerSmsMarketingConsentUpdateInput!) { r: customerSmsMarketingConsentUpdate(input: $input) { userErrors { field message } } }`, {
-            input: { customerId: id, smsMarketingConsent: sms },
+            input: { customerId: id, smsMarketingConsent: consent.sms },
+          });
+        }
+        if (consent.whatsApp && touched(WHATSAPP)) {
+          await mutate(shop, `mutation($input: CustomerWhatsAppMarketingConsentUpdateInput!) { r: customerWhatsAppMarketingConsentUpdate(input: $input) { userErrors { field message } } }`, {
+            input: { customerId: id, whatsAppMarketingConsent: consent.whatsApp },
           });
         }
       }
-      return changed.join(", ");
-    }
-
-    if (!dryRun) {
-      const r = await mutate<{ customer: { id: string } }>(shop, `mutation($input: CustomerInput!) { r: customerCreate(input: $input) { customer { id } userErrors { field message } } }`, {
-        input: { ...input, emailMarketingConsent: email, smsMarketingConsent: sms },
-      });
-      const main = JSON.stringify(mailingAddress(f, "defaultAddress") ?? null);
-      for (const a of itemKeys(f, "addressesV2")) {
-        const address = mailingAddress(f, `addressesV2[${a}]`);
-        if (!address) continue;
-        await mutate(shop, `mutation($c: ID!, $a: MailingAddressInput!, $d: Boolean) { r: customerAddressCreate(customerId: $c, address: $a, setAsDefault: $d) { userErrors { field message } } }`, {
-          c: r.customer.id,
-          a: address,
-          d: JSON.stringify(address) === main,
-        });
+      if (optOut) await mutate(shop, `mutation($e: String!) { r: dataSaleOptOut(email: $e) { userErrors { field message } } }`, { e: email });
+      for (const u of updates) await mutate(shop, ADDRESS_UPDATE, { c: id, id: u.id, a: u.a, d: JSON.stringify(u.a) === main });
+      for (const c of creates) await mutate(shop, ADDRESS_CREATE, { c: id, a: c.a, d: JSON.stringify(c.a) === main });
+      if (defaultMoves) {
+        await mutate(shop, `mutation($c: ID!, $a: ID!) { r: customerUpdateDefaultAddress(customerId: $c, addressId: $a) { userErrors { field message } } }`, { c: id, a: defaultMoves });
       }
     }
     return changed.join(", ");
