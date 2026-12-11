@@ -1,0 +1,363 @@
+{
+  "blogs": {
+    "news": {
+      "details": {
+        "createdAt": "2026-12-11T09:45:38Z",
+        "id": "gid://shopify/Blog/110973354232",
+        "updatedAt": "2026-12-11T09:45:38Z"
+      },
+      "fields": {
+        "commentPolicy": "CLOSED",
+        "handle": "news",
+        "metafields": null,
+        "templateSuffix": null,
+        "title": "News"
+      },
+      "handle": "news",
+      "matchedOn": "handle"
+    }
+  },
+  "collections": {
+    "frontpage": {
+      "details": {
+        "createdAt": "2026-12-11T09:45:39Z",
+        "id": "gid://shopify/Collection/518625001720",
+        "legacyResourceId": "518625001720",
+        "updatedAt": "2026-12-11T09:45:39Z"
+      },
+      "fields": {
+        "descriptionHtml": "",
+        "handle": "frontpage",
+        "image": null,
+        "metafields": null,
+        "products": null,
+        "seo.description": null,
+        "seo.title": null,
+        "sortOrder": "MOST_RELEVANT",
+        "sources": null,
+        "templateSuffix": null,
+        "title": "Home page"
+      },
+      "handle": "frontpage",
+      "matchedOn": "handle"
+    }
+  },
+  "definitions": {
+    "metaobject definition · shopify--knowledge-base-fact": {
+      "details": {
+        "createdAt": "2026-12-11T09:45:39Z",
+        "hasThumbnailField": "false",
+        "id": "gid://shopify/MetaobjectDefinition/44121129208",
+        "metaobjectsCount": "2",
+        "updatedAt": "2026-12-11T09:45:39Z"
+      },
+      "fields": {
+        "access.admin": "PUBLIC_READ_WRITE",
+        "access.storefront": "NONE",
+        "capability.onlineStore": "false",
+        "capability.publishable": "false",
+        "capability.renderable": "false",
+        "capability.translatable": "false",
+        "description": "Knowledge base facts inferred and suggested for a shop.",
+        "displayNameKey": "title",
+        "field.category.description": null,
+        "field.category.name": "Category",
+        "field.category.required": "false",
+        "field.category.type": "single_line_text_field",
+        "field.category.validation.choices": "[\"basic_info\",\"brand_info\",\"second_hand_info\",\"business_info\",\"shipping_info\",\"payment_info\",\"customer_service_info\",\"gift_services_info\",\"return_warranty_info\",\"company_policies_info\",\"business_dna\"]",
+        "field.external_id.description": null,
+        "field.external_id.name": "External ID",
+        "field.external_id.required": "false",
+        "field.external_id.type": "id",
+        "field.published.description": null,
+        "field.published.name": "Published",
+        "field.published.required": "true",
+        "field.published.type": "boolean",
+        "field.references.description": null,
+        "field.references.name": "References",
+        "field.references.required": "false",
+        "field.references.type": "list.single_line_text_field",
+        "field.source.description": null,
+        "field.source.name": "Source",
+        "field.source.required": "false",
+        "field.source.type": "single_line_text_field",
+        "field.source.validation.choices": "[\"storefront\",\"manual\",\"admin\"]",
+        "field.suggested_references.description": null,
+        "field.suggested_references.name": "Suggested References",
+        "field.suggested_references.required": "false",
+        "field.suggested_references.type": "list.single_line_text_field",
+        "field.suggested_value_boolean.description": null,
+        "field.suggested_value_boolean.name": "Suggested Value Boolean",
+        "field.suggested_value_boolean.required": "false",
+        "field.suggested_value_boolean.type": "boolean",
+        "field.suggested_value_number.description": null,
+        "field.suggested_value_number.name": "Suggested Value Number",
+        "field.suggested_value_number.required": "false",
+        "field.suggested_value_number.type": "number_decimal",
+        "field.suggested_value_reference.description": null,
+        "field.suggested_value_reference.name": "Suggested Value Reference",
+        "field.suggested_value_reference.required": "false",
+        "field.suggested_value_reference.type": "single_line_text_field",
+        "field.suggested_value_string.description": null,
+        "field.suggested_value_string.name": "Suggested Value String",
+        "field.suggested_value_string.required": "false",
+        "field.suggested_value_string.type": "multi_line_text_field",
+        "field.suggested_value_string_list.description": null,
+        "field.suggested_value_string_list.name": "Suggested Value String List",
+        "field.suggested_value_string_list.required": "false",
+        "field.suggested_value_string_list.type": "list.single_line_text_field",
+        "field.suggestion_state.description": null,
+        "field.suggestion_state.name": "Suggestion State",
+        "field.suggestion_state.required": "false",
+        "field.suggestion_state.type": "single_line_text_field",
+        "field.title.description": null,
+        "field.title.name": "Title",
+        "field.title.required": "true",
+        "field.title.type": "single_line_text_field",
+        "field.value_boolean.description": null,
+        "field.value_boolean.name": "Value Boolean",
+        "field.value_boolean.required": "false",
+        "field.value_boolean.type": "boolean",
+        "field.value_number.description": null,
+        "field.value_number.name": "Value Number",
+        "field.value_number.required": "false",
+        "field.value_number.type": "number_decimal",
+        "field.value_reference.description": null,
+        "field.value_reference.name": "Value Reference",
+        "field.value_reference.required": "false",
+        "field.value_reference.type": "single_line_text_field",
+        "field.value_string.description": null,
+        "field.value_string.name": "Value String",
+        "field.value_string.required": "false",
+        "field.value_string.type": "multi_line_text_field",
+        "field.value_string_list.description": null,
+        "field.value_string_list.name": "Value String List",
+        "field.value_string_list.required": "false",
+        "field.value_string_list.type": "list.single_line_text_field",
+        "fieldOrder": "[\"external_id\",\"published\",\"category\",\"source\",\"title\",\"value_string\",\"value_string_list\",\"value_boolean\",\"value_number\",\"value_reference\",\"references\",\"suggested_value_string\",\"suggested_value_string_list\",\"suggested_value_boolean\",\"suggested_value_number\",\"suggested_value_reference\",\"suggested_references\",\"suggestion_state\"]",
+        "name": "Knowledge Base Facts"
+      },
+      "handle": "metaobject definition · shopify--knowledge-base-fact",
+      "matchedOn": "metaobject type / metafield owner + namespace.key"
+    }
+  },
+  "menus": {
+    "customer-account-main-menu": {
+      "details": {
+        "createdAt": "2026-12-11T09:45:38Z",
+        "id": "gid://shopify/Menu/280373264632",
+        "items[Orders].id": "gid://shopify/MenuItem/682760110328",
+        "items[Orders].url": "https://shopify.com/87335436536/account/orders",
+        "items[Profile].id": "gid://shopify/MenuItem/682760143096",
+        "items[Profile].url": "https://shopify.com/87335436536/account/profile"
+      },
+      "fields": {
+        "handle": "customer-account-main-menu",
+        "itemOrder": "[\"Orders\",\"Profile\"]",
+        "items[Orders].items": null,
+        "items[Orders].tags": null,
+        "items[Orders].title": "Orders",
+        "items[Orders].type": "CUSTOMER_ACCOUNT_PAGE",
+        "items[Orders].url": "https://shopify.com/{store}/account/orders",
+        "items[Profile].items": null,
+        "items[Profile].tags": null,
+        "items[Profile].title": "Profile",
+        "items[Profile].type": "CUSTOMER_ACCOUNT_PAGE",
+        "items[Profile].url": "https://shopify.com/{store}/account/profile",
+        "title": "Customer account main menu"
+      },
+      "handle": "customer-account-main-menu",
+      "matchedOn": "handle"
+    },
+    "footer": {
+      "details": {
+        "createdAt": "2026-12-11T09:45:38Z",
+        "id": "gid://shopify/Menu/280373231864",
+        "items[Search].id": "gid://shopify/MenuItem/682760077560"
+      },
+      "fields": {
+        "handle": "footer",
+        "itemOrder": "[\"Search\"]",
+        "items[Search].items": null,
+        "items[Search].tags": null,
+        "items[Search].title": "Search",
+        "items[Search].type": "SEARCH",
+        "items[Search].url": "/search",
+        "title": "Footer menu"
+      },
+      "handle": "footer",
+      "matchedOn": "handle"
+    },
+    "main-menu": {
+      "details": {
+        "createdAt": "2026-12-11T09:45:38Z",
+        "id": "gid://shopify/Menu/280373199096",
+        "items[Catalog].id": "gid://shopify/MenuItem/682760012024",
+        "items[Contact].id": "gid://shopify/MenuItem/682760044792",
+        "items[Home].id": "gid://shopify/MenuItem/682759979256"
+      },
+      "fields": {
+        "handle": "main-menu",
+        "itemOrder": "[\"Home\",\"Catalog\",\"Contact\"]",
+        "items[Catalog].items": null,
+        "items[Catalog].tags": null,
+        "items[Catalog].title": "Catalog",
+        "items[Catalog].type": "CATALOG",
+        "items[Catalog].url": "/collections/all",
+        "items[Contact].items": null,
+        "items[Contact].tags": null,
+        "items[Contact].title": "Contact",
+        "items[Contact].type": "PAGE",
+        "items[Contact].url": "/pages/contact",
+        "items[Home].items": null,
+        "items[Home].tags": null,
+        "items[Home].title": "Home",
+        "items[Home].type": "FRONTPAGE",
+        "items[Home].url": "/",
+        "title": "Main menu"
+      },
+      "handle": "main-menu",
+      "matchedOn": "handle"
+    }
+  },
+  "metaobject:shopify--knowledge-base-fact": {
+    "delivery_countries": {
+      "details": {
+        "capabilities.onlineStore": null,
+        "capabilities.publishable": null,
+        "createdAt": "2026-12-11T09:45:40Z",
+        "displayName": "Delivery countries",
+        "id": "gid://shopify/Metaobject/768849674488",
+        "updatedAt": "2026-12-11T09:45:40Z"
+      },
+      "fieldTypes": {
+        "category": "single_line_text_field",
+        "external_id": "id",
+        "published": "boolean",
+        "references": "list.single_line_text_field",
+        "source": "single_line_text_field",
+        "suggested_references": "list.single_line_text_field",
+        "suggested_value_boolean": "boolean",
+        "suggested_value_number": "number_decimal",
+        "suggested_value_reference": "single_line_text_field",
+        "suggested_value_string": "multi_line_text_field",
+        "suggested_value_string_list": "list.single_line_text_field",
+        "suggestion_state": "single_line_text_field",
+        "title": "single_line_text_field",
+        "value_boolean": "boolean",
+        "value_number": "number_decimal",
+        "value_reference": "single_line_text_field",
+        "value_string": "multi_line_text_field",
+        "value_string_list": "list.single_line_text_field"
+      },
+      "fields": {
+        "category": "shipping_info",
+        "external_id": "delivery_countries",
+        "published": "true",
+        "references": null,
+        "source": "admin",
+        "suggested_references": null,
+        "suggested_value_boolean": null,
+        "suggested_value_number": null,
+        "suggested_value_reference": null,
+        "suggested_value_string": null,
+        "suggested_value_string_list": null,
+        "suggestion_state": null,
+        "title": "Delivery countries",
+        "value_boolean": null,
+        "value_number": null,
+        "value_reference": "shopify://shop/shipping-countries",
+        "value_string": null,
+        "value_string_list": null
+      },
+      "handle": "delivery_countries",
+      "matchedOn": "external_id"
+    },
+    "privacy_policy": {
+      "details": {
+        "capabilities.onlineStore": null,
+        "capabilities.publishable": null,
+        "createdAt": "2026-12-11T09:45:51Z",
+        "displayName": "Privacy policy",
+        "id": "gid://shopify/Metaobject/768849707256",
+        "updatedAt": "2026-12-11T09:45:51Z"
+      },
+      "fieldTypes": {
+        "category": "single_line_text_field",
+        "external_id": "id",
+        "published": "boolean",
+        "references": "list.single_line_text_field",
+        "source": "single_line_text_field",
+        "suggested_references": "list.single_line_text_field",
+        "suggested_value_boolean": "boolean",
+        "suggested_value_number": "number_decimal",
+        "suggested_value_reference": "single_line_text_field",
+        "suggested_value_string": "multi_line_text_field",
+        "suggested_value_string_list": "list.single_line_text_field",
+        "suggestion_state": "single_line_text_field",
+        "title": "single_line_text_field",
+        "value_boolean": "boolean",
+        "value_number": "number_decimal",
+        "value_reference": "single_line_text_field",
+        "value_string": "multi_line_text_field",
+        "value_string_list": "list.single_line_text_field"
+      },
+      "fields": {
+        "category": "company_policies_info",
+        "external_id": "privacy_policy",
+        "published": "true",
+        "references": null,
+        "source": "admin",
+        "suggested_references": null,
+        "suggested_value_boolean": null,
+        "suggested_value_number": null,
+        "suggested_value_reference": null,
+        "suggested_value_string": null,
+        "suggested_value_string_list": null,
+        "suggestion_state": null,
+        "title": "Privacy policy",
+        "value_boolean": null,
+        "value_number": null,
+        "value_reference": "shopify://policies/privacy-policy",
+        "value_string": null,
+        "value_string_list": null
+      },
+      "handle": "privacy_policy",
+      "matchedOn": "external_id"
+    }
+  },
+  "pages": {
+    "contact": {
+      "details": {
+        "createdAt": "2026-12-11T09:45:38Z",
+        "id": "gid://shopify/Page/167165395192",
+        "publishedAt": "2026-12-11T09:45:38Z",
+        "updatedAt": "2026-12-11T09:45:38Z"
+      },
+      "fields": {
+        "body": "",
+        "handle": "contact",
+        "isPublished": "true",
+        "metafields": null,
+        "templateSuffix": "contact",
+        "title": "Contact"
+      },
+      "handle": "contact",
+      "matchedOn": "handle"
+    }
+  },
+  "shop-metafields": {
+    "shop": {
+      "details": {
+        "createdAt": "2026-12-11T09:45:32Z",
+        "id": "gid://shopify/Shop/87335436536",
+        "updatedAt": "2026-12-11T10:25:08Z"
+      },
+      "fields": {
+        "metafields": null
+      },
+      "handle": "shop",
+      "matchedOn": "the shop"
+    }
+  }
+}
