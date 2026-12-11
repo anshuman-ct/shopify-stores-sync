@@ -4,7 +4,7 @@
 // later edit. Then it's written and read back. Nothing is ever deleted.
 import { fetchDefinitions, fetchEntries, gql, listStores } from "./stores.server.ts";
 import { definitionEntries } from "./definitions.ts";
-import { RESOURCES, fetchResource } from "./resources.server.ts";
+import { RESOURCES, completeLists, fetchResource, page, type NestedList } from "./resources.server.ts";
 import { sameFields, type ChangeItem, type ChangeSet } from "./changeset.ts";
 import { HANDLE_FIELD, type Entry } from "./metaobject-diff.ts";
 
@@ -38,6 +38,24 @@ export async function loadSection(shop: string, section: string, opts: { keyFiel
 
 type Node = { id: string; handle?: string; sku?: string | null; title?: string; blog?: { handle: string } } | null;
 
+const TARGET_VARIANTS: NestedList = { name: "variants", first: 250, selection: "id sku title selectedOptions { name value }" };
+type TargetProduct = {
+  id: string;
+  options: { id: string; name: string; optionValues: { id: string; name: string }[] }[];
+  variants: { nodes: { id: string; sku: string | null; title: string; selectedOptions: { name: string; value: string }[] }[] };
+};
+
+/** The target's product with every variant (null if it has none by that handle). */
+async function targetProduct(shop: string, handle: string): Promise<TargetProduct | null> {
+  const d = await gql<{ p: TargetProduct | null }>(
+    shop,
+    `query($h: String!) { p: productByIdentifier(identifier: {handle: $h}) { id options { id name optionValues { id name } } ${page(TARGET_VARIANTS)} } }`,
+    { h: handle },
+  );
+  if (d.p) await completeLists(d.p, [{ path: "variants", owner: "Product", list: TARGET_VARIANTS }], (q, v) => gql(shop, q, v));
+  return d.p;
+}
+
 /** Turns a store-neutral label like "Product:red-snowboard" back into the target store's ID. */
 export async function resolveLabel(shop: string, label: string): Promise<string> {
   if (label.startsWith("gid://")) throw new Error(`${label} couldn't be identified in the source store`);
@@ -51,13 +69,11 @@ export async function resolveLabel(shop: string, label: string): Promise<string>
   if (kind === "Metaobject") {
     const d = await gql<{ m: Node }>(shop, `query($t: String!, $h: String!) { m: metaobjectByHandle(handle: {type: $t, handle: $h}) { id } }`, { t: first, h: second });
     id = d.m?.id;
-  } else if (kind === "Product" || kind === "ProductVariant") {
-    const d = await gql<{ p: (Node & { variants: { nodes: Node[] } }) | null }>(
-      shop,
-      `query($h: String!) { p: productByIdentifier(identifier: {handle: $h}) { id variants(first: 250) { nodes { id sku title } } } }`,
-      { h: first },
-    );
-    id = kind === "Product" ? d.p?.id : d.p?.variants.nodes.find((v) => v?.sku === second || v?.title === second)?.id;
+  } else if (kind === "Product") {
+    const d = await gql<{ p: Node }>(shop, `query($h: String!) { p: productByIdentifier(identifier: {handle: $h}) { id } }`, { h: first });
+    id = d.p?.id;
+  } else if (kind === "ProductVariant") {
+    id = (await targetProduct(shop, first))?.variants.nodes.find((v) => v.sku === second || v.title === second)?.id;
   } else if (kind === "Collection") {
     const d = await gql<{ c: Node }>(shop, `query($h: String!) { c: collectionByIdentifier(identifier: {handle: $h}) { id } }`, { h: first });
     id = d.c?.id;
@@ -95,11 +111,12 @@ async function targetValue(shop: string, type: string | undefined, value: string
   return JSON.stringify(await Promise.all((JSON.parse(value) as string[]).map((l) => resolveLabel(shop, l))));
 }
 
-/** Runs a mutation aliased `r` and throws its user errors. */
-async function mutate(shop: string, query: string, variables: Record<string, unknown>) {
-  const data = await gql<{ r: { userErrors: { field?: string[] | null; message: string }[] } }>(shop, query, variables);
+/** Runs a mutation aliased `r`, throws its user errors, and returns its payload. */
+async function mutate<T = object>(shop: string, query: string, variables: Record<string, unknown>): Promise<T> {
+  const data = await gql<{ r: T & { userErrors: { field?: string[] | null; message: string }[] } }>(shop, query, variables);
   const errors = data.r.userErrors;
   if (errors.length) throw new Error(errors.map((e) => `${e.field?.join(".") ?? ""}: ${e.message}`).join("; "));
+  return data.r;
 }
 
 /** Fields the PR changes: every non-empty field when the record is new. */
@@ -180,18 +197,19 @@ type Fields = Record<string, string | null>;
 const bool = (v: string | null | undefined) => (v == null ? undefined : v === "true");
 const html = (shop: string, v: string | null | undefined) => (v == null ? null : forStore(shop, v));
 
-/** MetafieldInputs for the record's metafields (flattened as metafields[ns.key].*). */
-async function metafieldInputs(shop: string, item: ChangeItem) {
+/** MetafieldInputs for the record's metafields (flattened as <prefix>metafields[ns.key].*, e.g. prefix "variants[Red]."). */
+async function metafieldInputs(shop: string, item: ChangeItem, prefix = "") {
   const ids = new Set(
     [...Object.keys(item.after.fields), ...Object.keys(item.before?.fields ?? {})]
-      .map((k) => /^metafields\[(.+?)\]\./.exec(k)?.[1])
+      .filter((k) => k.startsWith(prefix))
+      .map((k) => /^metafields\[(.+?)\]\./.exec(k.slice(prefix.length))?.[1])
       .filter((id): id is string => !!id),
   );
   const inputs = [];
   for (const id of ids) {
-    const f = (name: string) => item.after.fields[`metafields[${id}].${name}`];
+    const f = (name: string) => item.after.fields[`${prefix}metafields[${id}].${name}`];
     if (f("value") == null) {
-      if (item.before?.fields[`metafields[${id}].value`] != null) throw new Error(`removing metafield ${id} isn't applied (deletes are never applied)`);
+      if (item.before?.fields[`${prefix}metafields[${id}].value`] != null) throw new Error(`removing metafield ${id} isn't applied (deletes are never applied)`);
       continue;
     }
     inputs.push({ namespace: f("namespace"), key: f("key"), type: f("type"), value: await targetValue(shop, f("type") ?? undefined, f("value")) });
@@ -271,19 +289,21 @@ const redirectWriter = contentWriter("urlRedirect", redirectId, async (shop, f) 
 
 // ---- Shop metafields ----
 
+async function setMetafields(shop: string, ownerId: string, metafields: Awaited<ReturnType<typeof metafieldInputs>>) {
+  for (let i = 0; i < metafields.length; i += 25) {
+    // metafieldsSet takes at most 25 at a time
+    await mutate(shop, `mutation($m: [MetafieldsSetInput!]!) { r: metafieldsSet(metafields: $m) { userErrors { field message } } }`, {
+      m: metafields.slice(i, i + 25).map((m) => ({ ...m, ownerId })),
+    });
+  }
+}
+
 const shopMetafieldWriter: Writer = {
   load: (shop, item) => loadSection(shop, item.section),
   async write(shop, item, _current, dryRun) {
     const metafields = await metafieldInputs(shop, item);
     const { s } = await gql<{ s: { id: string } }>(shop, `{ s: shop { id } }`, {});
-    if (!dryRun) {
-      for (let i = 0; i < metafields.length; i += 25) {
-        // metafieldsSet takes at most 25 at a time
-        await mutate(shop, `mutation($m: [MetafieldsSetInput!]!) { r: metafieldsSet(metafields: $m) { userErrors { field message } } }`, {
-          m: metafields.slice(i, i + 25).map((m) => ({ ...m, ownerId: s.id })),
-        });
-      }
-    }
+    if (!dryRun) await setMetafields(shop, s.id, metafields);
     return changedFields(item).join(", ");
   },
 };
@@ -370,9 +390,8 @@ const menuWriter: Writer = {
 
 // ---- Collections ----
 
-const isSmart = (f: Fields) => f["ruleSet.appliedDisjunctively"] != null;
-const productHandles = (f: Fields) => Object.keys(f).filter((k) => /^products\[.+\]\.handle$/.test(k) && f[k]).map((k) => f[k]!);
-const COLLECTION_PRODUCT_CAP = 200; // products(first: 200) in the compare query
+// A collection's products follow its sources (API 2026-10+) and each store's own catalogue.
+const COLLECTION_DERIVED = /^products\[/;
 
 async function waitForJob(shop: string, id: string) {
   for (let i = 0; i < 20; i++) {
@@ -382,27 +401,113 @@ async function waitForJob(shop: string, id: string) {
   }
 }
 
-// shortcut: uses the deprecated rule-set model (CollectionInput, collectionAddProducts/RemoveProducts), matching the
-// ruleSet the compare reads; collections with several sources need the new `sources` model, which this can't express.
-// Move both read and write to `sources` before the API version in use (2026-10) is retired.
+async function metafieldDefinitionId(shop: string, f: Fields, p: string): Promise<string> {
+  const i = { ownerType: f[`${p}.ownerType`], namespace: f[`${p}.namespace`], key: f[`${p}.key`] };
+  const d = await gql<{ d: { id: string } | null }>(shop, `query($i: MetafieldDefinitionIdentifierInput!) { d: metafieldDefinition(identifier: $i) { id } }`, { i });
+  if (!d.d) throw new Error(`metafield definition ${i.namespace}.${i.key} doesn't exist in ${shop}; promote it first`);
+  return d.d.id;
+}
+
+/**
+ * One source condition as its input, e.g. { productTag: { relation, values, matchType } }. The compare reads each
+ * condition as <inputField> (its relation), <inputField>Value(s) and <inputField>MatchType (see resources.server.ts).
+ */
+export async function conditionInput(shop: string, f: Fields, p: string): Promise<Record<string, unknown>> {
+  const type = f[`${p}__typename`] ?? "";
+  const kind = type.replace(/^CollectionSource(Inclusion|Exclusion)Condition/, "");
+  const key = kind[0].toLowerCase() + kind.slice(1);
+  // Unknown: a condition type this API version can't describe. MetafieldInteger has no relation or value to copy.
+  if (key === "unknown" || key === "metafieldInteger") throw new Error(`collection condition ${type} can't be applied yet`);
+  const g = (suffix: string) => f[`${p}${key}${suffix}`];
+  const values = `${p}${key}Values`;
+  const value = `${p}${key}Value`;
+  const input: Record<string, unknown> = {};
+  if (g("") != null) input.relation = g("");
+  if (g("MatchType") != null) input.matchType = g("MatchType");
+
+  if (key === "productCategory") {
+    input.values = await Promise.all(
+      itemKeys(f, values).map(async (i) => ({
+        categoryId: await categoryId(shop, f[`${values}[${i}].category.name`], f[`${values}[${i}].category.fullName`]),
+        includeDescendants: f[`${values}[${i}].includeDescendants`] === "true",
+      })),
+    );
+  } else if (key === "collection") {
+    input.values = await Promise.all(itemKeys(f, values).map((i) => resolveLabel(shop, `Collection:${f[`${values}[${i}].handle`]}`)));
+  } else if (key === "metafieldMetaobjectList") {
+    input.values = await Promise.all(itemKeys(f, values).map((i) => resolveLabel(shop, `Metaobject:${f[`${values}[${i}].type`]}/${f[`${values}[${i}].handle`]}`)));
+  } else if (values in f) {
+    input.values = list(f[values]);
+  }
+
+  if (key === "variantPrice" || key === "variantCompareAtPrice") {
+    input.value = f[`${value}.amount`] == null ? null : { amount: f[`${value}.amount`], currencyCode: f[`${value}.currencyCode`] };
+  } else if (key === "variantWeight") {
+    input.value = { value: Number(f[`${value}.value`]), unit: f[`${value}.unit`] };
+  } else if (key === "variantInventory") {
+    input.value = Number(f[value]);
+  } else if (key === "metafieldBoolean") {
+    input.value = f[value] === "true";
+  } else if (key === "metafieldMetaobject") {
+    input.value = await resolveLabel(shop, `Metaobject:${f[`${value}.type`]}/${f[`${value}.handle`]}`);
+  } else if (value in f) {
+    input.value = f[value]; // metafieldInt (a String), metafieldDecimal
+  }
+
+  if (key.startsWith("metafield")) input.definitionId = await metafieldDefinitionId(shop, f, `${p}definition`);
+  return { [key]: input };
+}
+
+const byIndex = (a: string, b: string) => Number(a) - Number(b);
+
+/** CollectionCreateSourceTargetInput for each of the collection's sources. */
+async function sourceInputs(shop: string, f: Fields) {
+  return Promise.all(
+    itemKeys(f, "sources").map(async (s) => {
+      const p = `sources[${s}].`;
+      const [type, title, description] = [f[`${p}__typename`], f[`${p}title`], f[`${p}description`]];
+      if (type === "CollectionSubCollectionsSource") {
+        const handles = itemKeys(f, `${p}collections`).map((c) => f[`${p}collections[${c}].handle`]);
+        return { subCollections: { title, description, collectionIds: await Promise.all(handles.map((h) => resolveLabel(shop, `Collection:${h}`))) } };
+      }
+      if (type !== "CollectionConditionsSource") throw new Error(`collection source ${type} can't be applied yet`);
+      // shortcut: a shared source is one object used by several collections; this creates a copy per collection instead.
+      if (f[`${p}shareable`] === "true") throw new Error("shared collection sources can't be applied yet");
+
+      const side = async (name: "inclusion" | "exclusion") => {
+        const q = `${p}${name}.`;
+        if (!Object.keys(f).some((k) => k.startsWith(q) && f[k] !== null)) return undefined;
+        const selections = itemKeys(f, `${q}selections`);
+        return {
+          matchType: f[`${q}matchType`] ?? undefined,
+          // In their recorded order, so they read back at the same positions.
+          conditions: await Promise.all(itemKeys(f, `${q}conditions`).sort(byIndex).map((c) => conditionInput(shop, f, `${q}conditions[${c}].`))),
+          selections: await Promise.all(
+            selections.map(async (h) => {
+              const productId = await resolveLabel(shop, `Product:${f[`${q}selections[${h}].handle`]}`);
+              const variants = f[`${q}selections[${h}].variantIds`];
+              if (name === "exclusion" || variants == null) return { productId };
+              return { productId, variantIds: await Promise.all(list(variants).map((l) => resolveLabel(shop, l))) };
+            }),
+          ),
+        };
+      };
+      return { source: { title, description, targetType: f[`${p}targetType`] ?? undefined, inclusion: await side("inclusion"), exclusion: await side("exclusion") } };
+    }),
+  );
+}
+
 const collectionWriter: Writer = {
   load: (shop, item) => loadSection(shop, item.section),
-  // A smart collection's products follow its rules and each store's own catalogue.
-  derived: (field, item) => isSmart(item.after.fields) && field.startsWith("products["),
+  derived: (field) => COLLECTION_DERIVED.test(field),
   async write(shop, item, current, dryRun) {
     const f = item.after.fields;
-    const smart = isSmart(f);
-    // shortcut: collection images are CDN files (file:<name>); applying them needs read_files to find the file in the target.
-    if (changedFields(item).some((k) => k.startsWith("image."))) throw new Error("collection images can't be applied yet");
-    if (current && isSmart(current.fields) !== smart) throw new Error("Shopify can't turn a manual collection into a smart one or back; recreate it");
-
-    const rules = Object.keys(f)
-      .map((k) => /^ruleSet\.rules\[(\d+)\]\.column$/.exec(k)?.[1])
-      .filter((i): i is string => i !== undefined)
-      .sort((a, b) => Number(a) - Number(b))
-      .map((i) => ({ column: f[`ruleSet.rules[${i}].column`]!, relation: f[`ruleSet.rules[${i}].relation`]!, condition: f[`ruleSet.rules[${i}].condition`] ?? "" }));
-    // shortcut: metafield rules point at a metafield definition ID the snapshot doesn't hold; set them in admin.
-    if (rules.some((r) => r.column.includes("METAFIELD"))) throw new Error("smart-collection rules on metafields can't be applied yet");
+    const changed = changedFields(item);
+    if (Object.keys(f).some((k) => k.startsWith("ruleSet."))) {
+      throw new Error("this record predates collection sources (API 2026-10); take a new snapshot and raise the PR again");
+    }
+    // shortcut: collection images are CDN files (file:<name>); applying them needs the source store's file URL.
+    if (changed.some((k) => k.startsWith("image."))) throw new Error("collection images can't be applied yet");
 
     const input = {
       title: f.title,
@@ -412,43 +517,581 @@ const collectionWriter: Writer = {
       templateSuffix: f.templateSuffix,
       seo: { title: f["seo.title"], description: f["seo.description"] },
       metafields: await metafieldInputs(shop, item),
-      ...(smart ? { ruleSet: { appliedDisjunctively: f["ruleSet.appliedDisjunctively"] === "true", rules } } : {}),
     };
-
-    const wanted = smart ? [] : productHandles(f);
-    const had = smart || !current ? [] : productHandles(current.fields);
-    // shortcut: membership is compared on the first 200 products only; bigger manual collections need a paginated read.
-    if (wanted.length >= COLLECTION_PRODUCT_CAP || had.length >= COLLECTION_PRODUCT_CAP) {
-      throw new Error(`manual collections with ${COLLECTION_PRODUCT_CAP}+ products can't be applied yet`);
-    }
-    const ids = async (handles: string[]) => Promise.all(handles.map((h) => resolveLabel(shop, `Product:${h}`)));
-    const add = await ids(wanted.filter((h) => !had.includes(h)));
-    const remove = await ids(had.filter((h) => !wanted.includes(h)));
-    const id = current ? await resolveLabel(shop, `Collection:${item.key}`) : null;
+    const sourcesChanged = !current || changed.some((k) => k.startsWith("sources["));
+    const sources = sourcesChanged ? await sourceInputs(shop, f) : [];
+    const target = current
+      ? (await gql<{ c: { id: string; sources: { id: string }[] } | null }>(shop, `query($h: String!) { c: collectionByIdentifier(identifier: {handle: $h}) { id sources { id } } }`, { h: item.key })).c
+      : null;
+    if (current && !target) throw new Error(`collection ${item.key} doesn't exist in ${shop}`);
 
     if (!dryRun) {
-      if (!id) {
-        await mutate(shop, `mutation($input: CollectionInput!) { r: collectionCreate(input: $input) { userErrors { field message } } }`, { input: { ...input, products: add } });
+      if (!target) {
+        await mutate(shop, `mutation($c: CollectionCreateInput!) { r: collectionCreate(collection: $c) { userErrors { field message } } }`, { c: { ...input, sources } });
       } else {
-        await mutate(shop, `mutation($input: CollectionInput!) { r: collectionUpdate(input: $input) { userErrors { field message } } }`, { input: { ...input, id } });
-        if (add.length) {
-          await mutate(shop, `mutation($id: ID!, $p: [ID!]!) { r: collectionAddProducts(id: $id, productIds: $p) { userErrors { field message } } }`, { id, p: add });
-        }
-        if (remove.length) {
-          // Takes products out of the collection; the products themselves are untouched.
-          const d = await gql<{ r: { job: { id: string } | null; userErrors: { field?: string[]; message: string }[] } }>(
-            shop,
-            `mutation($id: ID!, $p: [ID!]!) { r: collectionRemoveProducts(id: $id, productIds: $p) { job { id } userErrors { field message } } }`,
-            { id, p: remove },
-          );
-          if (d.r.userErrors.length) throw new Error(d.r.userErrors.map((e) => e.message).join("; "));
-          if (d.r.job) await waitForJob(shop, d.r.job.id);
-        }
+        // Sources are part of the collection, like a menu's items: when they change, they're all replaced from the PR.
+        // Products themselves are untouched; only which ones the collection shows changes.
+        const r = await mutate<{ job: { id: string } | null }>(
+          shop,
+          `mutation($c: CollectionUpdateInput!) { r: collectionUpdate(collection: $c) { job { id } userErrors { field message } } }`,
+          { c: { ...input, id: target.id, ...(sourcesChanged ? { sourcesToDelete: target.sources.map((s) => s.id), sourcesToCreate: sources } : {}) } },
+        );
+        if (r.job) await waitForJob(shop, r.job.id);
       }
     }
     // shortcut: publishing to sales channels isn't in the snapshot; a new collection starts unpublished.
-    const written = changedFields(item).filter((k) => !(smart && k.startsWith("products["))).join(", ");
-    return id ? written : `${written} (created unpublished; publish it in admin)`;
+    const written = changed.filter((k) => !COLLECTION_DERIVED.test(k)).join(", ");
+    return target ? written : `${written} (created unpublished; publish it in admin)`;
+  },
+};
+
+// ---- Shared by products, discounts, customers and orders ----
+
+/** Keys of the list items flattened under `prefix`: "variants" → ["Red", "Blue"] for variants[Red].…, variants[Blue].… */
+export function itemKeys(f: Fields, prefix: string): string[] {
+  const start = prefix.length + 1;
+  return [...new Set(Object.keys(f).filter((k) => k.startsWith(`${prefix}[`)).map((k) => k.slice(start, k.indexOf("].", start))))];
+}
+const list = (v: string | null | undefined): string[] => (v ? JSON.parse(v) : []);
+const num = (v: string | null | undefined) => (v == null ? null : Number(v));
+const moneyOf = (f: Fields, p: string) => (f[`${p}.amount`] == null ? undefined : { amount: f[`${p}.amount`], currencyCode: f[`${p}.currencyCode`] });
+/** MoneyBagInput: the shop's currency, and the customer's when it was recorded. */
+const money = (f: Fields, p: string) =>
+  moneyOf(f, `${p}.shopMoney`) && { shopMoney: moneyOf(f, `${p}.shopMoney`), presentmentMoney: moneyOf(f, `${p}.presentmentMoney`) };
+
+/** Throws for the first pattern any filled-in field matches: things a writer can't apply yet. */
+function refuse(f: Fields, checks: [RegExp, string][]) {
+  for (const [pattern, what] of checks) {
+    if (Object.keys(f).some((k) => pattern.test(k) && f[k] !== null)) throw new Error(`${what} can't be applied yet`);
+  }
+}
+
+/** MailingAddressInput for the address flattened under `p` (e.g. "shippingAddress"); undefined when there's none. */
+export function mailingAddress(f: Fields, p: string) {
+  if (!Object.keys(f).some((k) => k.startsWith(`${p}.`) && f[k] !== null)) return undefined;
+  const v = (k: string) => f[`${p}.${k}`] ?? undefined;
+  return {
+    firstName: v("firstName"),
+    lastName: v("lastName"),
+    company: v("company"),
+    address1: v("address1"),
+    address2: v("address2"),
+    city: v("city"),
+    provinceCode: v("provinceCode"),
+    zip: v("zip"),
+    countryCode: v("countryCodeV2"),
+    phone: v("phone"),
+  };
+}
+
+// ---- Products ----
+
+// Fields Shopify works out itself, or that this writer leaves alone.
+// shortcut: media, variant images and swatches are CDN files (file:<name>) and a PR doesn't carry the source store's
+// file URLs; sales-channel publishing and stock levels aren't in the snapshot. Add them in admin.
+export const PRODUCT_DERIVED = new RegExp(
+  [
+    "^(description|onlineStoreUrl|onlineStorePreviewUrl|hasOnlyDefaultVariant|hasOutOfStockVariants|hasVariantsThatRequiresComponents|totalInventory|tracksInventory)$",
+    "^(priceRangeV2|compareAtPriceRange|giftCardSettings|mediaCount|variantsCount|productComponentsCount|feedback|events|collections|productParents|bundleConsolidatedOptions|media|featuredMedia|availablePublicationsCount|resourcePublicationsCount|resourcePublicationsV2|unpublishedPublications|sellingPlanGroupsCount)\\b",
+    "^options\\[.+?\\]\\.(values$|optionValues\\[.+?\\]\\.(?!name$))",
+    "^variants\\[.+?\\]\\.(title$|media\\b|inventoryItem\\.unitCost\\.currencyCode$)",
+  ].join("|"),
+);
+
+/** Taxonomy category IDs are the same in every store; find it by its full name. */
+async function categoryId(shop: string, name: string | null, fullName: string | null): Promise<string | null> {
+  if (!name) return null;
+  const d = await gql<{ t: { categories: { nodes: { id: string; fullName: string }[] } } }>(
+    shop,
+    `query($s: String!) { t: taxonomy { categories(first: 50, search: $s) { nodes { id fullName } } } }`,
+    { s: name },
+  );
+  const id = d.t.categories.nodes.find((c) => c.fullName === fullName)?.id;
+  if (!id) throw new Error(`product category ${fullName} wasn't found in ${shop}'s taxonomy`);
+  return id;
+}
+
+/** ProductSetInput for the whole product. Existing options and variants keep their IDs, so stock and order history stay attached. */
+async function productInput(shop: string, item: ChangeItem, target: TargetProduct | null) {
+  const f = item.after.fields;
+  refuse(f, [
+    [/^(bundleComponents|productComponents)\[/, "bundles"],
+    [/^combinedListing/, "combined listings"],
+    [/^sellingPlanGroups\[/, "selling plans"],
+    [/^options\[.+?\]\.linkedMetafield\./, "options linked to metafields"],
+  ]);
+  // productSet deletes variants it isn't sent; the snapshot holds every variant, so this sends them all.
+  const variantKeys = itemKeys(f, "variants");
+
+  const productOptions = itemKeys(f, "options")
+    .sort((a, b) => Number(f[`options[${a}].position`]) - Number(f[`options[${b}].position`]))
+    .map((o) => {
+      const name = f[`options[${o}].name`]!;
+      const existing = target?.options.find((x) => x.name === name);
+      // `values` keeps the store's order; the optionValues[...] keys are sorted in the snapshot.
+      const names = list(f[`options[${o}].values`]);
+      const values = names.length ? names : itemKeys(f, `options[${o}].optionValues`).map((v) => f[`options[${o}].optionValues[${v}].name`]!);
+      return {
+        ...(existing ? { id: existing.id } : {}),
+        name,
+        position: Number(f[`options[${o}].position`]),
+        values: values.map((value) => {
+          const id = existing?.optionValues.find((x) => x.name === value)?.id;
+          return id ? { id, name: value } : { name: value };
+        }),
+      };
+    });
+
+  const variants = await Promise.all(
+    variantKeys.map(async (v) => {
+      const p = `variants[${v}].`;
+      const g = (k: string) => f[p + k];
+      const optionValues = itemKeys(f, `${p}selectedOptions`).map((o) => ({ optionName: g(`selectedOptions[${o}].name`)!, name: g(`selectedOptions[${o}].value`)! }));
+      const id = target?.variants.nodes.find(
+        (n) => n.selectedOptions.length === optionValues.length && optionValues.every((o) => n.selectedOptions.some((s) => s.name === o.optionName && s.value === o.name)),
+      )?.id;
+      const weight = g("inventoryItem.measurement.weight.value");
+      const unit = g("unitPriceMeasurement.quantityUnit");
+      return {
+        ...(id ? { id } : {}),
+        optionValues,
+        position: num(g("position")) ?? undefined,
+        price: g("price"),
+        compareAtPrice: g("compareAtPrice"),
+        sku: g("sku"),
+        barcodes: g("barcode") ? [{ value: g("barcode") }] : [],
+        taxable: bool(g("taxable")),
+        inventoryPolicy: g("inventoryPolicy") ?? undefined,
+        requiresComponents: bool(g("requiresComponents")),
+        showUnitPrice: bool(g("showUnitPrice")),
+        ...(unit
+          ? {
+              unitPriceMeasurement: {
+                quantityUnit: unit,
+                quantityValue: num(g("unitPriceMeasurement.quantityValue")),
+                referenceUnit: g("unitPriceMeasurement.referenceUnit"),
+                referenceValue: num(g("unitPriceMeasurement.referenceValue")),
+              },
+            }
+          : {}),
+        inventoryItem: {
+          tracked: bool(g("inventoryItem.tracked")),
+          requiresShipping: bool(g("inventoryItem.requiresShipping")),
+          cost: g("inventoryItem.unitCost.amount"),
+          countryCodeOfOrigin: g("inventoryItem.countryCodeOfOrigin"),
+          provinceCodeOfOrigin: g("inventoryItem.provinceCodeOfOrigin"),
+          harmonizedSystemCode: g("inventoryItem.harmonizedSystemCode"),
+          ...(weight != null ? { measurement: { weight: { value: Number(weight), unit: g("inventoryItem.measurement.weight.unit") } } } : {}),
+        },
+        metafields: await metafieldInputs(shop, item, p),
+      };
+    }),
+  );
+
+  return {
+    title: f.title,
+    handle: f.handle,
+    descriptionHtml: html(shop, f.descriptionHtml),
+    vendor: f.vendor,
+    productType: f.productType,
+    status: f.status ?? undefined,
+    tags: list(f.tags),
+    templateSuffix: f.templateSuffix,
+    giftCard: bool(f.isGiftCard),
+    giftCardTemplateSuffix: f.giftCardTemplateSuffix,
+    requiresSellingPlan: bool(f.requiresSellingPlan),
+    category: await categoryId(shop, f["category.name"], f["category.fullName"]),
+    seo: { title: f["seo.title"], description: f["seo.description"] },
+    metafields: await metafieldInputs(shop, item),
+    productOptions,
+    variants,
+  };
+}
+
+const productWriter: Writer = {
+  load: (shop, item) => loadSection(shop, item.section),
+  derived: (field) => PRODUCT_DERIVED.test(field),
+  async write(shop, item, current, dryRun) {
+    const target = current ? await targetProduct(shop, item.key) : null;
+    if (current && !target) throw new Error(`product ${item.key} doesn't exist in ${shop}`);
+    const input = await productInput(shop, item, target);
+    if (!dryRun) {
+      await mutate(
+        shop,
+        `mutation($input: ProductSetInput!, $identifier: ProductSetIdentifiers) {
+          r: productSet(input: $input, identifier: $identifier, synchronous: true) { userErrors { field message } }
+        }`,
+        { input, identifier: target ? { id: target.id } : null },
+      );
+    }
+    const written = changedFields(item).filter((k) => !PRODUCT_DERIVED.test(k)).join(", ");
+    return target ? written : `${written} (created without images, stock or sales channels; add them in admin)`;
+  },
+};
+
+// ---- Discounts ----
+
+// Mutation prefix, input argument and payload node per discount type. App discounts aren't here: their app makes them.
+const DISCOUNT_KINDS: Record<string, { mutation: string; arg: string; node: "codeDiscountNode" | "automaticDiscountNode" }> = {
+  DiscountCodeBasic: { mutation: "discountCodeBasic", arg: "basicCodeDiscount", node: "codeDiscountNode" },
+  DiscountCodeBxgy: { mutation: "discountCodeBxgy", arg: "bxgyCodeDiscount", node: "codeDiscountNode" },
+  DiscountCodeFreeShipping: { mutation: "discountCodeFreeShipping", arg: "freeShippingCodeDiscount", node: "codeDiscountNode" },
+  DiscountAutomaticBasic: { mutation: "discountAutomaticBasic", arg: "automaticBasicDiscount", node: "automaticDiscountNode" },
+  DiscountAutomaticBxgy: { mutation: "discountAutomaticBxgy", arg: "automaticBxgyDiscount", node: "automaticDiscountNode" },
+  DiscountAutomaticFreeShipping: { mutation: "discountAutomaticFreeShipping", arg: "freeShippingAutomaticDiscount", node: "automaticDiscountNode" },
+};
+
+/** DiscountCustomerGetsValueInput for the value flattened under `p`. */
+export function discountValue(f: Fields, p: string): Record<string, unknown> {
+  switch (f[`${p}.__typename`]) {
+    case "DiscountPercentage":
+      return { percentage: Number(f[`${p}.percentage`]) };
+    case "DiscountAmount":
+      return { discountAmount: { amount: f[`${p}.amount.amount`], appliesOnEachItem: bool(f[`${p}.appliesOnEachItem`]) } };
+    case "DiscountOnQuantity": {
+      const e = `${p}.effect`;
+      const effect = f[`${e}.__typename`] === "DiscountPercentage" ? { percentage: Number(f[`${e}.percentage`]) } : { amount: f[`${e}.amount.amount`] };
+      return { discountOnQuantity: { quantity: f[`${p}.quantity.quantity`], effect } };
+    }
+    default:
+      throw new Error(`discount value ${f[`${p}.__typename`]} can't be applied yet`);
+  }
+}
+
+/** DiscountMinimumRequirementInput, or undefined when there's no minimum. */
+export function minimumRequirement(f: Fields) {
+  switch (f["minimumRequirement.__typename"]) {
+    case "DiscountMinimumQuantity":
+      return { quantity: { greaterThanOrEqualToQuantity: f["minimumRequirement.greaterThanOrEqualToQuantity"] } };
+    case "DiscountMinimumSubtotal":
+      return { subtotal: { greaterThanOrEqualToSubtotal: f["minimumRequirement.greaterThanOrEqualToSubtotal.amount"] } };
+    default:
+      return undefined;
+  }
+}
+
+/** DiscountItemsInput: what to add, and what the target has that the PR doesn't (removed). */
+async function discountItems(shop: string, f: Fields, had: Fields | undefined, p: string) {
+  if (f[`${p}.allItems`] === "true") return { all: true };
+  const labels = (fields: Fields | undefined, kind: string) =>
+    fields
+      ? itemKeys(fields, `${p}.${kind}`).map((k) => {
+          const q = `${p}.${kind}[${k}].`;
+          if (kind === "products") return `Product:${fields[`${q}handle`]}`;
+          if (kind === "collections") return `Collection:${fields[`${q}handle`]}`;
+          return `ProductVariant:${fields[`${q}product.handle`]}/${fields[`${q}sku`] || fields[`${q}title`]}`;
+        })
+      : [];
+  const change = async (kind: string) => {
+    const [want, have] = [labels(f, kind), labels(had, kind)];
+    const ids = (ls: string[]) => Promise.all(ls.map((l) => resolveLabel(shop, l)));
+    return { add: await ids(want.filter((l) => !have.includes(l))), remove: await ids(have.filter((l) => !want.includes(l))) };
+  };
+  if (labels(f, "collections").length) return { collections: await change("collections") };
+  const [products, variants] = [await change("products"), await change("productVariants")];
+  return { products: { productsToAdd: products.add, productsToRemove: products.remove, productVariantsToAdd: variants.add, productVariantsToRemove: variants.remove } };
+}
+
+async function discountInput(shop: string, item: ChangeItem, had: Fields | undefined) {
+  const f = item.after.fields;
+  const type = f.__typename!;
+  const codes = itemKeys(f, "codes");
+  if (codes.length > 1 || Number(f["codesCount.count"] ?? 1) > 1) throw new Error("discounts with more than one code can't be applied yet");
+  refuse(f, [[/^rollouts\[/, "discount rollouts"]]);
+  const context = f["context.__typename"];
+  if (context && context !== "DiscountBuyerSelectionAll") throw new Error("discounts for specific customers, segments or markets can't be applied yet");
+
+  const input: Record<string, unknown> = {
+    title: f.title,
+    startsAt: f.startsAt,
+    endsAt: f.endsAt,
+    tags: list(f.tags),
+    combinesWith: {
+      orderDiscounts: bool(f["combinesWith.orderDiscounts"]),
+      productDiscounts: bool(f["combinesWith.productDiscounts"]),
+      shippingDiscounts: bool(f["combinesWith.shippingDiscounts"]),
+    },
+    ...(context ? { context: { all: "ALL" } } : {}),
+  };
+  const isCode = type.startsWith("DiscountCode");
+  if (isCode) Object.assign(input, { code: f[`codes[${codes[0]}].code`], usageLimit: num(f.usageLimit), appliesOncePerCustomer: bool(f.appliesOncePerCustomer) });
+  if (f["customerGets.value.__typename"]) {
+    input.customerGets = {
+      value: discountValue(f, "customerGets.value"),
+      items: await discountItems(shop, f, had, "customerGets.items"),
+      appliesOnOneTimePurchase: bool(f["customerGets.appliesOnOneTimePurchase"]),
+      appliesOnSubscription: bool(f["customerGets.appliesOnSubscription"]),
+    };
+  }
+  if (type.endsWith("Bxgy")) {
+    input.customerBuys = {
+      value: f["customerBuys.value.__typename"] === "DiscountPurchaseAmount" ? { amount: f["customerBuys.value.amount"] } : { quantity: f["customerBuys.value.quantity"] },
+      items: await discountItems(shop, f, had, "customerBuys.items"),
+      isOneTimePurchase: bool(f["customerBuys.isOneTimePurchase"]),
+      isSubscription: bool(f["customerBuys.isSubscription"]),
+    };
+    // Int on code discounts, UnsignedInt64 (a string) on automatic ones.
+    input.usesPerOrderLimit = isCode ? num(f.usesPerOrderLimit) : f.usesPerOrderLimit;
+  } else {
+    const min = minimumRequirement(f);
+    // shortcut: clearing a minimum needs a null-valued input whose shape isn't settled; remove it in admin.
+    if (!min && had && minimumRequirement(had)) throw new Error("removing a discount's minimum requirement can't be applied yet");
+    if (min) input.minimumRequirement = min;
+    input.recurringCycleLimit = num(f.recurringCycleLimit ?? f.recurringCycleLimitAuto);
+  }
+  if (type.endsWith("FreeShipping")) {
+    const dest = f["destinationSelection.__typename"];
+    if (f["destinationSelection.includeRestOfWorld"] === "true") throw new Error("free shipping to the rest of the world can't be applied yet");
+    const [want, have] = [list(f["destinationSelection.countries"]), list(had?.["destinationSelection.countries"])];
+    Object.assign(input, {
+      destination:
+        dest === "DiscountCountryAll"
+          ? { all: true }
+          : { countries: { add: want.filter((c) => !have.includes(c)), remove: have.filter((c) => !want.includes(c)) } },
+      maximumShippingPrice: f["maximumShippingPrice.amount"],
+      appliesOnOneTimePurchase: bool(f.appliesOnOneTimePurchase),
+      appliesOnSubscription: bool(f.appliesOnSubscription),
+    });
+  }
+  return input;
+}
+
+/** The target's discount node: code discounts by their code, automatic ones by title (the snapshot's keys). */
+async function discountNodeId(shop: string, key: string, isCode: boolean): Promise<string> {
+  if (isCode) {
+    const d = await gql<{ n: { id: string } | null }>(shop, `query($c: String!) { n: codeDiscountNodeByCode(code: $c) { id } }`, { c: key });
+    if (d.n) return d.n.id;
+  } else {
+    const d = await gql<{ n: { nodes: { id: string; discount: { title?: string } }[] } }>(
+      shop,
+      `query($q: String!) { n: discountNodes(first: 10, query: $q) { nodes { id discount {
+        ... on DiscountAutomaticBasic { title } ... on DiscountAutomaticBxgy { title } ... on DiscountAutomaticFreeShipping { title }
+      } } } }`,
+      { q: `title:${JSON.stringify(key)}` },
+    );
+    const id = d.n.nodes.find((n) => n.discount.title === key)?.id;
+    if (id) return id;
+  }
+  throw new Error(`discount ${key} doesn't exist in ${shop}`);
+}
+
+const discountWriter: Writer = {
+  load: (shop, item) => loadSection(shop, item.section),
+  // Older snapshots recorded status, which Shopify derives from the dates.
+  derived: (field) => field === "status",
+  async write(shop, item, current, dryRun) {
+    const type = item.after.fields.__typename ?? "";
+    const kind = DISCOUNT_KINDS[type];
+    if (!kind) throw new Error(`${type} discounts are made by their app; create them there`);
+    if (current && current.fields.__typename !== type) throw new Error(`Shopify can't turn a ${current.fields.__typename} into a ${type}; recreate it`);
+    const input = await discountInput(shop, item, current?.fields);
+    const metafields = await metafieldInputs(shop, item);
+    const id = current ? await discountNodeId(shop, item.key, kind.node === "codeDiscountNode") : null;
+    if (!dryRun) {
+      const r = await (id
+        ? mutate<Record<string, { id: string }>>(shop, `mutation($id: ID!, $input: ${type}Input!) { r: ${kind.mutation}Update(id: $id, ${kind.arg}: $input) { ${kind.node} { id } userErrors { field message } } }`, { id, input })
+        : mutate<Record<string, { id: string }>>(shop, `mutation($input: ${type}Input!) { r: ${kind.mutation}Create(${kind.arg}: $input) { ${kind.node} { id } userErrors { field message } } }`, { input }));
+      if (metafields.length) await setMetafields(shop, r[kind.node].id, metafields);
+    }
+    const written = changedFields(item).join(", ");
+    return id ? written : `${written} (usage counts start at zero)`;
+  },
+};
+
+// ---- Customers ----
+
+// What apply writes, and so what it checks: the rest of a customer (orders, events, statistics, tokens, ...) is Shopify's.
+const ADDRESS_WRITTEN = "(firstName|lastName|company|address1|address2|city|provinceCode|zip|countryCodeV2|phone)$";
+export const CUSTOMER_WRITTEN = new RegExp(
+  [
+    "^(firstName|lastName|note|tags|locale|taxExempt|taxExemptions)$",
+    "^(defaultEmailAddress\\.emailAddress|defaultPhoneNumber\\.phoneNumber)$",
+    "^(defaultEmailAddress|defaultPhoneNumber)\\.(marketingState|marketingOptInLevel|marketingUpdatedAt)$",
+    `^(addressesV2\\[.+?\\]|defaultAddress)\\.${ADDRESS_WRITTEN}`,
+    "^metafields\\[",
+  ].join("|"),
+);
+
+/** Marketing consent to copy. NOT_SUBSCRIBED is the default, and the other states only Shopify sets. */
+function consent(f: Fields, p: string) {
+  const state = f[`${p}.marketingState`];
+  if (state !== "SUBSCRIBED" && state !== "UNSUBSCRIBED") return undefined;
+  return { marketingState: state, marketingOptInLevel: f[`${p}.marketingOptInLevel`] ?? undefined, consentUpdatedAt: f[`${p}.marketingUpdatedAt`] ?? undefined };
+}
+
+async function customerId(shop: string, f: Fields): Promise<string> {
+  const [email, phone] = [f["defaultEmailAddress.emailAddress"], f["defaultPhoneNumber.phoneNumber"]];
+  if (!email && !phone) throw new Error("a customer with no email or phone can't be found to update");
+  const d = await gql<{ c: { id: string } | null }>(shop, `query($i: CustomerIdentifierInput!) { c: customerByIdentifier(identifier: $i) { id } }`, {
+    i: email ? { emailAddress: email } : { phoneNumber: phone },
+  });
+  if (!d.c) throw new Error(`customer ${email ?? phone} doesn't exist in ${shop}`);
+  return d.c.id;
+}
+
+const customerWriter: Writer = {
+  load: (shop, item) => loadSection(shop, item.section),
+  derived: (field) => !CUSTOMER_WRITTEN.test(field),
+  async write(shop, item, current, dryRun) {
+    const f = item.after.fields;
+    const input = {
+      firstName: f.firstName,
+      lastName: f.lastName,
+      email: f["defaultEmailAddress.emailAddress"],
+      phone: f["defaultPhoneNumber.phoneNumber"],
+      note: f.note,
+      tags: list(f.tags),
+      locale: f.locale ?? undefined,
+      taxExempt: bool(f.taxExempt),
+      taxExemptions: list(f.taxExemptions),
+      metafields: await metafieldInputs(shop, item),
+    };
+    const [email, sms] = [consent(f, "defaultEmailAddress"), consent(f, "defaultPhoneNumber")];
+    const changed = changedFields(item).filter((k) => CUSTOMER_WRITTEN.test(k));
+
+    if (current) {
+      // shortcut: matching addresses across stores needs a content key; edit an existing customer's addresses in admin.
+      if (changed.some((k) => /^(addressesV2|defaultAddress)\b/.test(k))) throw new Error("address changes on an existing customer can't be applied yet");
+      const id = await customerId(shop, current.fields);
+      if (!dryRun) {
+        await mutate(shop, `mutation($input: CustomerInput!) { r: customerUpdate(input: $input) { userErrors { field message } } }`, { input: { ...input, id } });
+        if (email && changed.some((k) => k.startsWith("defaultEmailAddress.marketing"))) {
+          await mutate(shop, `mutation($input: CustomerEmailMarketingConsentUpdateInput!) { r: customerEmailMarketingConsentUpdate(input: $input) { userErrors { field message } } }`, {
+            input: { customerId: id, emailMarketingConsent: email },
+          });
+        }
+        if (sms && changed.some((k) => k.startsWith("defaultPhoneNumber.marketing"))) {
+          await mutate(shop, `mutation($input: CustomerSmsMarketingConsentUpdateInput!) { r: customerSmsMarketingConsentUpdate(input: $input) { userErrors { field message } } }`, {
+            input: { customerId: id, smsMarketingConsent: sms },
+          });
+        }
+      }
+      return changed.join(", ");
+    }
+
+    if (!dryRun) {
+      const r = await mutate<{ customer: { id: string } }>(shop, `mutation($input: CustomerInput!) { r: customerCreate(input: $input) { customer { id } userErrors { field message } } }`, {
+        input: { ...input, emailMarketingConsent: email, smsMarketingConsent: sms },
+      });
+      const main = JSON.stringify(mailingAddress(f, "defaultAddress") ?? null);
+      for (const a of itemKeys(f, "addressesV2")) {
+        const address = mailingAddress(f, `addressesV2[${a}]`);
+        if (!address) continue;
+        await mutate(shop, `mutation($c: ID!, $a: MailingAddressInput!, $d: Boolean) { r: customerAddressCreate(customerId: $c, address: $a, setAsDefault: $d) { userErrors { field message } } }`, {
+          c: r.customer.id,
+          a: address,
+          d: JSON.stringify(address) === main,
+        });
+      }
+    }
+    return changed.join(", ");
+  },
+};
+
+// ---- Orders ----
+
+// What apply writes, and so what it checks: everything else on an order (totals Shopify works out, risk, events, tokens,
+// fulfillment orders, ...) is Shopify's. sourceName isn't written: an app can't claim Shopify's own channels (web, pos, ...).
+// shortcut: fulfillments come across as a status only (no tracking or locations); refunded and cancelled orders are refused.
+const SHOP_MONEY = "\\.shopMoney\\.(amount|currencyCode)$";
+export const ORDER_WRITTEN = new RegExp(
+  [
+    "^(name|email|phone|note|tags|poNumber|test|processedAt|closedAt|currencyCode|presentmentCurrencyCode|taxesIncluded|discountCodes)$",
+    "^(displayFinancialStatus|displayFulfillmentStatus|customer\\.defaultEmailAddress\\.emailAddress)$",
+    `^(billingAddress|shippingAddress)\\.${ADDRESS_WRITTEN}`,
+    "^customAttributes\\[",
+    `^lineItems\\[.+?\\]\\.(quantity$|sku$|variantTitle$|vendor$|requiresShipping$|taxable$|product\\.handle$|customAttributes\\[|originalUnitPriceSet${SHOP_MONEY})`,
+    `^shippingLines\\[.+?\\]\\.(title$|code$|source$|originalPriceSet${SHOP_MONEY})`,
+    `^taxLines\\[.+?\\]\\.(title$|rate$|priceSet${SHOP_MONEY})`,
+    `^transactions\\[.+?\\]\\.(kind$|status$|gateway$|processedAt$|amountSet${SHOP_MONEY})`,
+    "^metafields\\[",
+  ].join("|"),
+);
+const FULFILLMENT_STATUS: Record<string, string> = { FULFILLED: "FULFILLED", PARTIALLY_FULFILLED: "PARTIAL", RESTOCKED: "RESTOCKED" };
+
+async function orderCreateInput(shop: string, item: ChangeItem) {
+  const f = item.after.fields;
+  refuse(f, [
+    [/^refunds\[/, "refunded orders"],
+    [/^cancelledAt$/, "cancelled orders"],
+  ]);
+  const taxLines = (p: string) =>
+    itemKeys(f, `${p}taxLines`).map((t) => ({ title: f[`${p}taxLines[${t}].title`], rate: f[`${p}taxLines[${t}].rate`], priceSet: money(f, `${p}taxLines[${t}].priceSet`) }));
+
+  const lineItems = await Promise.all(
+    itemKeys(f, "lineItems").map(async (k) => {
+      const p = `lineItems[${k}].`;
+      const g = (x: string) => f[p + x];
+      const handle = g("product.handle");
+      // A line whose product was deleted becomes a custom line with the same title and price.
+      const variantId = handle ? await resolveLabel(shop, `ProductVariant:${handle}/${g("sku") || g("variantTitle") || "Default Title"}`) : null;
+      return {
+        ...(variantId ? { variantId } : { title: g("name") }),
+        quantity: Number(g("quantity")),
+        priceSet: money(f, `${p}originalUnitPriceSet`),
+        sku: g("sku"),
+        variantTitle: g("variantTitle"),
+        vendor: g("vendor"),
+        requiresShipping: bool(g("requiresShipping")),
+        taxable: bool(g("taxable")),
+        properties: itemKeys(f, `${p}customAttributes`).map((a) => ({ name: g(`customAttributes[${a}].key`), value: g(`customAttributes[${a}].value`) })),
+      };
+    }),
+  );
+  const transactions = itemKeys(f, "transactions").map((t) => {
+    const p = `transactions[${t}].`;
+    return { kind: f[`${p}kind`], status: f[`${p}status`], gateway: f[`${p}gateway`], processedAt: f[`${p}processedAt`], amountSet: money(f, `${p}amountSet`) };
+  });
+  const email = f["customer.defaultEmailAddress.emailAddress"];
+  const [code] = list(f.discountCodes);
+
+  return {
+    name: f.name,
+    email: f.email,
+    phone: f.phone,
+    note: f.note,
+    tags: list(f.tags),
+    poNumber: f.poNumber,
+    test: bool(f.test),
+    processedAt: f.processedAt,
+    closedAt: f.closedAt,
+    currency: f.currencyCode,
+    presentmentCurrency: f.presentmentCurrencyCode,
+    taxesIncluded: bool(f.taxesIncluded),
+    ...(email ? { customer: { toAssociate: { id: await customerId(shop, { "defaultEmailAddress.emailAddress": email }) } } } : {}),
+    billingAddress: mailingAddress(f, "billingAddress"),
+    shippingAddress: mailingAddress(f, "shippingAddress"),
+    customAttributes: itemKeys(f, "customAttributes").map((a) => ({ key: f[`customAttributes[${a}].key`], value: f[`customAttributes[${a}].value`] })),
+    lineItems,
+    shippingLines: itemKeys(f, "shippingLines").map((s) => {
+      const p = `shippingLines[${s}].`;
+      return { title: f[`${p}title`], code: f[`${p}code`], source: f[`${p}source`], priceSet: money(f, `${p}originalPriceSet`) };
+    }),
+    taxLines: taxLines(""),
+    transactions,
+    // With transactions, Shopify works the financial status out from them.
+    ...(transactions.length ? {} : { financialStatus: f.displayFinancialStatus }),
+    fulfillmentStatus: FULFILLMENT_STATUS[f.displayFulfillmentStatus ?? ""],
+    // shortcut: the order's first code carries its whole discount as a fixed amount; per-line and automatic discounts aren't split out.
+    ...(code ? { discountCode: { itemFixedDiscountCode: { code, amountSet: money(f, "totalDiscountsSet") } } } : {}),
+    metafields: await metafieldInputs(shop, item),
+  };
+}
+
+// Order names (#1001) are per store: the same name in another store is a different order, so an order is only ever created.
+const orderWriter: Writer = {
+  load: (shop, item) => loadSection(shop, item.section),
+  derived: (field) => !ORDER_WRITTEN.test(field),
+  async write(shop, item, current, dryRun) {
+    if (current) throw new Error(`${shop} has its own order ${item.key}; orders are created, never changed`);
+    const order = await orderCreateInput(shop, item);
+    if (!dryRun) {
+      await mutate(shop, `mutation($order: OrderCreateOrderInput!, $options: OrderCreateOptionsInput) { r: orderCreate(order: $order, options: $options) { userErrors { field message } } }`, {
+        order,
+        options: { sendReceipt: false, sendFulfillmentReceipt: false, inventoryBehaviour: "BYPASS" },
+      });
+    }
+    return `${changedFields(item).filter((k) => ORDER_WRITTEN.test(k)).join(", ")} (no emails sent, stock untouched)`;
   },
 };
 
@@ -592,17 +1235,22 @@ const definitionWriter: Writer = {
 };
 
 // In the order a merge applies them: schema before entries, blogs before their articles,
-// and the things menus link to before menus.
+// and the things menus, discounts and orders point at before them.
+// A product metafield pointing at a metaobject added in the same merge fails; re-run the workflow once it's in.
 const WRITERS: [string, Writer][] = [
   ["definitions", definitionWriter],
+  ["products", productWriter], // before metaobject fields, collections, discounts, menus and orders that point at them
   ["metaobject:", metaobjectWriter],
   ["shop-metafields", shopMetafieldWriter],
   ["blogs", blogWriter],
   ["pages", pageWriter],
   ["articles", articleWriter],
   ["collections", collectionWriter],
+  ["customers", customerWriter],
+  ["discounts", discountWriter], // after the products and collections they apply to
   ["menus", menuWriter], // after what menus link to
   ["redirects", redirectWriter],
+  ["orders", orderWriter], // after their products and customers
 ];
 const rank = (section: string) => WRITERS.findIndex(([m]) => (m.endsWith(":") ? section.startsWith(m) : section === m));
 
