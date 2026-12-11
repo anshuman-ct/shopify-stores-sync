@@ -134,35 +134,64 @@ type Writer = {
   derived?: (field: string, item: ChangeItem) => boolean;
 };
 
-async function applyItem(shop: string, item: ChangeItem, dryRun: boolean, writer: Writer): Promise<ItemResult> {
-  const find = async () => (await writer.load(shop, item)).find((e) => e.key === item.key);
-  const own = (e: Entry): Entry =>
+/**
+ * Applies one section's items. The section is read from the store once before writing and once after, not
+ * per item: per item, a PR with hundreds of records re-read the growing section hundreds of times.
+ */
+export async function applySection(shop: string, items: ChangeItem[], dryRun: boolean, writer: Writer): Promise<ItemResult[]> {
+  const own = (e: Entry, item: ChangeItem): Entry =>
     writer.derived ? { ...e, fields: Object.fromEntries(Object.entries(e.fields).filter(([k]) => !writer.derived!(k, item))) } : e;
-  const same = (a: Entry, b: Entry) => sameFields(own(a), own(b));
+  const same = (a: Entry, b: Entry, item: ChangeItem) => sameFields(own(a, item), own(b, item));
+  // Every item of a section loads the same way (load only looks at its section and match field).
+  const read = async () => {
+    const byKey = new Map<string, Entry>();
+    for (const e of await writer.load(shop, items[0])) if (e.key && !byKey.has(e.key)) byKey.set(e.key, e);
+    return byKey;
+  };
 
-  const current = await find();
-  // Snapshot PRs, and promotions applied earlier, land here: nothing to write.
-  if (current && same(current, item.after)) return { item, outcome: "in sync", detail: `${shop} already matches` };
-  if (item.status === "added" && current) return { item, outcome: "skipped", detail: `already exists in ${shop}` };
-  if (item.status === "modified") {
-    if (!current) return { item, outcome: "skipped", detail: `was deleted in ${shop} after the PR was raised` };
-    if (!same(current, item.before!)) {
-      return { item, outcome: "skipped", detail: `changed in ${shop} after the PR was raised; raise a new PR` };
-    }
+  const results: ItemResult[] = [];
+  const written: { at: number; wrote: string }[] = [];
+  const before = await read();
+  for (const item of items) {
+    const current = before.get(item.key);
+    const result = await (async (): Promise<ItemResult | string> => {
+      // Snapshot PRs, and promotions applied earlier, land here: nothing to write.
+      if (current && same(current, item.after, item)) return { item, outcome: "in sync", detail: `${shop} already matches` };
+      if (item.status === "added" && current) return { item, outcome: "skipped", detail: `already exists in ${shop}` };
+      if (item.status === "modified") {
+        if (!current) return { item, outcome: "skipped", detail: `was deleted in ${shop} after the PR was raised` };
+        if (!same(current, item.before!, item)) return { item, outcome: "skipped", detail: `changed in ${shop} after the PR was raised; raise a new PR` };
+      }
+      try {
+        const wrote = (await writer.write(shop, item, current, dryRun)) || "the handle";
+        return dryRun ? { item, outcome: "would apply", detail: `would write ${wrote}` } : wrote;
+      } catch (e) {
+        return { item, outcome: "failed", detail: e instanceof Error ? e.message : String(e) };
+      }
+    })();
+    if (typeof result === "string") {
+      written.push({ at: results.length, wrote: result });
+      results.push({ item, outcome: "failed", detail: "written; not read back yet" });
+    } else results.push(result);
+    console.log(`[apply] ${item.label} · ${item.key}: ${typeof result === "string" ? `wrote ${result}` : result.outcome}`);
   }
+  if (!written.length) return results;
 
-  let wrote: string;
+  let after: Map<string, Entry>;
   try {
-    wrote = (await writer.write(shop, item, current, dryRun)) || "the handle";
+    after = await read();
   } catch (e) {
-    return { item, outcome: "failed", detail: e instanceof Error ? e.message : String(e) };
+    for (const w of written) results[w.at].detail = `written, but reading it back failed: ${e instanceof Error ? e.message : String(e)}`;
+    return results;
   }
-  if (dryRun) return { item, outcome: "would apply", detail: `would write ${wrote}` };
-
-  const written = await find();
-  return written && same(written, item.after)
-    ? { item, outcome: "applied", detail: `wrote ${wrote}` }
-    : { item, outcome: "failed", detail: `written, but ${shop} still differs from the PR; check it in admin` };
+  for (const { at, wrote } of written) {
+    const item = results[at].item;
+    const e = after.get(item.key);
+    results[at] = e && same(e, item.after, item)
+      ? { item, outcome: "applied", detail: `wrote ${wrote}` }
+      : { item, outcome: "failed", detail: `written, but ${shop} still differs from the PR; check it in admin` };
+  }
+  return results;
 }
 
 // ---- Metaobject entries ----
@@ -1322,16 +1351,25 @@ export async function applyChangeSet(cs: ChangeSet, { dryRun = false } = {}): Pr
   // Metaobject definitions before metafield definitions, which can reference them.
   const order = (i: ChangeItem) => rank(i.section) * 2 + (i.key.startsWith(MF_DEF) ? 1 : 0);
   const results: ItemResult[] = [];
-  for (const item of [...cs.items].sort((a, b) => order(a) - order(b))) {
-    if (!APPLY_SUPPORTED(item.section)) {
+  // Runs of the same section (and order), each applied together.
+  const sorted = [...cs.items].sort((a, b) => order(a) - order(b) || a.section.localeCompare(b.section));
+  const groups: ChangeItem[][] = [];
+  for (const item of sorted) {
+    const last = groups[groups.length - 1];
+    if (last && last[0].section === item.section && order(last[0]) === order(item)) last.push(item);
+    else groups.push([item]);
+  }
+  for (const group of groups) {
+    if (!APPLY_SUPPORTED(group[0].section)) {
       // Tracked in the snapshot for history and diffs; there's no writer for it yet.
-      results.push({ item, outcome: "recorded", detail: `in the snapshot only; applying ${item.label} isn't supported yet` });
+      for (const item of group) results.push({ item, outcome: "recorded", detail: `in the snapshot only; applying ${item.label} isn't supported yet` });
       continue;
     }
     try {
-      results.push(await applyItem(cs.to, item, dryRun, WRITERS[rank(item.section)][1]));
+      results.push(...(await applySection(cs.to, group, dryRun, WRITERS[rank(group[0].section)][1])));
     } catch (e) {
-      results.push({ item, outcome: "failed", detail: e instanceof Error ? e.message : String(e) });
+      // Reading the section failed before anything was written.
+      for (const item of group) results.push({ item, outcome: "failed", detail: e instanceof Error ? e.message : String(e) });
     }
   }
   return results;
