@@ -25,6 +25,9 @@ Nested lists (variants, media, metafields, line items, addresses, discount items
 - [ ] Orders older than 60 days: add `read_all_orders` (needs Shopify's approval)
 - [ ] Order fulfillments, transactions and refunds are plain lists, not pages: 250 each per order
 - [ ] Sales on an order's agreements: 20 per agreement (agreements aren't Nodes, so they can't be paged)
+- [ ] A product bundle component's variants, and a component type's variants: 10 each (inside list items that aren't Nodes)
+- [ ] Product translations and market (contextual) prices: they take a locale or market argument, so reading them means looping over the store's languages and markets
+- [ ] Stock levels are keyed by position, not location: adding a location shifts the keys
 - [ ] Order and customer fields behind other scopes are read only once every store can read them. Added (no approval needed): `read_payment_terms`, `read_returns`, `read_store_credit_accounts`, `read_store_credit_account_transactions`, `read_customer_merge`. Still to request from Shopify (Dev Dashboard → Settings → Access requests), then add to `shopify.app.toml`:
   - [ ] `read_users`: staff on orders, refunds, returns, transactions and comments (Plus/Advanced stores only; Shopify Support enables it)
   - [ ] `read_own_subscription_contracts` and `read_customer_payment_methods`: line item contracts, customer subscriptions and payment methods ("Subscription APIs" request)

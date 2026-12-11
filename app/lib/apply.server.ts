@@ -586,15 +586,19 @@ export function mailingAddress(f: Fields, p: string) {
 
 // ---- Products ----
 
-// Fields Shopify works out itself, or that this writer leaves alone.
+// What apply writes, and so what it checks: the rest of a product (counts, prices Shopify works out, stock, events,
+// publications, bundles, ...) is Shopify's, or not applied yet.
 // shortcut: media, variant images and swatches are CDN files (file:<name>) and a PR doesn't carry the source store's
-// file URLs; sales-channel publishing and stock levels aren't in the snapshot. Add them in admin.
-export const PRODUCT_DERIVED = new RegExp(
+// file URLs; sales-channel publishing and stock levels aren't applied. Add them in admin.
+export const PRODUCT_WRITTEN = new RegExp(
   [
-    "^(description|onlineStoreUrl|onlineStorePreviewUrl|hasOnlyDefaultVariant|hasOutOfStockVariants|hasVariantsThatRequiresComponents|totalInventory|tracksInventory)$",
-    "^(priceRangeV2|compareAtPriceRange|giftCardSettings|mediaCount|variantsCount|productComponentsCount|feedback|events|collections|productParents|bundleConsolidatedOptions|media|featuredMedia|availablePublicationsCount|resourcePublicationsCount|resourcePublicationsV2|unpublishedPublications|sellingPlanGroupsCount)\\b",
-    "^options\\[.+?\\]\\.(values$|optionValues\\[.+?\\]\\.(?!name$))",
-    "^variants\\[.+?\\]\\.(title$|media\\b|inventoryItem\\.unitCost\\.currencyCode$)",
+    "^(title|handle|descriptionHtml|vendor|productType|status|tags|templateSuffix|isGiftCard|giftCardTemplateSuffix|requiresSellingPlan)$",
+    "^(category\\.(name|fullName)|seo\\.(title|description))$",
+    "^metafields\\[",
+    "^options\\[.+?\\]\\.(name$|position$|optionValues\\[.+?\\]\\.name$)",
+    "^variants\\[.+?\\]\\.(position|price|compareAtPrice|sku|barcode|taxable|inventoryPolicy|requiresComponents|showUnitPrice)$",
+    "^variants\\[.+?\\]\\.(selectedOptions\\[.+?\\]\\.(name|value)$|unitPriceMeasurement\\.(quantityUnit|quantityValue|referenceUnit|referenceValue)$|metafields\\[)",
+    "^variants\\[.+?\\]\\.inventoryItem\\.(tracked|requiresShipping|unitCost\\.amount|countryCodeOfOrigin|provinceCodeOfOrigin|harmonizedSystemCode|measurement\\.weight\\.(value|unit))$",
   ].join("|"),
 );
 
@@ -615,7 +619,7 @@ async function categoryId(shop: string, name: string | null, fullName: string | 
 async function productInput(shop: string, item: ChangeItem, target: TargetProduct | null) {
   const f = item.after.fields;
   refuse(f, [
-    [/^(bundleComponents|productComponents)\[/, "bundles"],
+    [/^(bundleComponents|productComponents)\[|^variants\[.+?\]\.productVariantComponents\[/, "bundles"],
     [/^combinedListing/, "combined listings"],
     [/^sellingPlanGroups\[/, "selling plans"],
     [/^options\[.+?\]\.linkedMetafield\./, "options linked to metafields"],
@@ -710,7 +714,7 @@ async function productInput(shop: string, item: ChangeItem, target: TargetProduc
 
 const productWriter: Writer = {
   load: (shop, item) => loadSection(shop, item.section),
-  derived: (field) => PRODUCT_DERIVED.test(field),
+  derived: (field) => !PRODUCT_WRITTEN.test(field),
   async write(shop, item, current, dryRun) {
     const target = current ? await targetProduct(shop, item.key) : null;
     if (current && !target) throw new Error(`product ${item.key} doesn't exist in ${shop}`);
@@ -724,7 +728,7 @@ const productWriter: Writer = {
         { input, identifier: target ? { id: target.id } : null },
       );
     }
-    const written = changedFields(item).filter((k) => !PRODUCT_DERIVED.test(k)).join(", ");
+    const written = changedFields(item).filter((k) => PRODUCT_WRITTEN.test(k)).join(", ");
     return target ? written : `${written} (created without images, stock or sales channels; add them in admin)`;
   },
 };

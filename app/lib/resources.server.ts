@@ -35,6 +35,8 @@ export type Resource = {
 
 export type NestedList = {
   name: string;
+  /** Response name when the same field is read more than once with different arguments. */
+  alias?: string;
   /** Arguments other than first/after, e.g. "onlyPublished: false". */
   args?: string;
   /** Page size: the first page sits in the main query, so this keeps that query under Shopify's 1000-point cost limit. */
@@ -46,10 +48,10 @@ export type ListPath = { path: string; owner: string; list: NestedList };
 
 /** The list as a connection selection, first page or (with after) a later one. A directive goes before the selection. */
 export const page = (l: NestedList, { after = false, directive = "" } = {}) =>
-  `${l.name}(first: ${l.first}${after ? ", after: $after" : ""}${l.args ? `, ${l.args}` : ""}) ${directive} { nodes { ${l.selection} } pageInfo { hasNextPage endCursor } }`;
+  `${l.alias ? `${l.alias}: ` : ""}${l.name}(first: ${l.first}${after ? ", after: $after" : ""}${l.args ? `, ${l.args}` : ""}) ${directive} { nodes { ${l.selection} } pageInfo { hasNextPage endCursor } }`;
 
 /** Lists that hang straight off the record. */
-const on = (owner: string, ...lists: NestedList[]): ListPath[] => lists.map((list) => ({ path: list.name, owner, list }));
+const on = (owner: string, ...lists: NestedList[]): ListPath[] => lists.map((list) => ({ path: list.alias ?? list.name, owner, list }));
 
 /** Variables a selection uses besides $id and $after: the @include gates, all Boolean. */
 const gatesIn = (text: string) => [...new Set([...text.matchAll(/\$(\w+)/g)].map((m) => m[1]))].filter((v) => v !== "id" && v !== "after");
@@ -112,31 +114,71 @@ const METAFIELD_FIELDS = "id legacyResourceId namespace key type value createdAt
 const METAFIELD_LIST: NestedList = { name: "metafields", first: 30, selection: METAFIELD_FIELDS };
 const METAFIELDS = page(METAFIELD_LIST);
 
-const MEDIA: NestedList = { name: "media", first: 20, selection: "id createdAt alt mediaContentType status preview { image { id url } }" };
+const MONEY_V2 = `amount currencyCode`;
+// Locations need read_locations (or read_inventory / read_markets_home); without it Shopify refuses the whole query.
+const LOCATION_REF = "@include(if: $locations) { id name }";
+const LOCATION = `location ${LOCATION_REF}`;
+const EVENT = `__typename id createdAt action message appTitle attributeToApp attributeToUser criticalAlert
+  ... on BasicEvent { additionalContent additionalData arguments hasAdditionalContent secondaryMessage subjectType basicAuthor: author }
+  ... on CommentEvent {
+    rawMessage edited canEdit canDelete author @include(if: $users) { id name }
+    attachments { id name fileExtension size url image { url } }
+    embed { __typename ... on Node { id } }
+  }`;
+
+// Media come in four kinds. Their source fields have different types, so each kind's sources get their own name.
+const IMAGE = "id url altText width height thumbhash";
+const FILE_ERRORS = "fileErrors { code details message }";
+const VIDEO_SOURCE = "url format mimeType width height fileSize";
+const MODEL_SOURCE = "url format mimeType filesize";
+const MEDIA_FIELDS = `__typename id createdAt alt mediaContentType status
+  preview { status image { ${IMAGE} } }
+  mediaErrors { code details message } mediaWarnings { code message }
+  ... on MediaImage { fileStatus mimeType image { ${IMAGE} } imageSource: originalSource { url fileSize } ${FILE_ERRORS} }
+  ... on Video { fileStatus filename duration videoSource: originalSource { ${VIDEO_SOURCE} } videoSources: sources { ${VIDEO_SOURCE} } ${FILE_ERRORS} }
+  ... on ExternalVideo { fileStatus host embedUrl originUrl ${FILE_ERRORS} }
+  ... on Model3d {
+    fileStatus filename boundingBox { size { x y z } } ${FILE_ERRORS}
+    modelSource: originalSource { ${MODEL_SOURCE} } modelSources: sources { ${MODEL_SOURCE} }
+  }`;
+const MEDIA: NestedList = { name: "media", first: 5, selection: MEDIA_FIELDS };
 const PRODUCT_COLLECTIONS: NestedList = { name: "collections", first: 50, selection: "id handle" };
+// shortcut: a bundle component's variants, and a component type's variants, sit in list items that aren't Nodes, so they
+// can't be paged: only the first 10 of each are read.
 const BUNDLE_COMPONENTS: NestedList = {
   name: "bundleComponents",
-  first: 30,
+  first: 10,
   selection: `componentProduct { id handle }
     quantity
-    quantityOption { name values { name quantity } }
+    componentVariantsCount { count precision }
+    componentVariants(first: 10) { nodes { id sku title } }
+    quantityOption { name parentOption { id name } values { name quantity } }
     optionSelections { componentOption { id name } parentOption { id name } values { value selectionStatus } }`,
 };
 const PRODUCT_COMPONENTS: NestedList = {
   name: "productComponents",
-  first: 20,
-  selection: "product { id handle } componentVariantsCount { count } nonComponentVariantsCount { count }",
+  first: 10,
+  selection: `product { id handle } componentVariantsCount { count precision } nonComponentVariantsCount { count precision }
+    componentVariants(first: 10) { nodes { id sku title } } nonComponentVariants(first: 10) { nodes { id sku title } }`,
 };
-const PRODUCT_PARENTS: NestedList = { name: "productParents", first: 20, selection: "id handle" };
-const COMBINED_LISTING_CHILDREN: NestedList = { name: "combinedListingChildren", first: 50, selection: "createdAt product { id handle } parentVariant { id title }" };
-const EVENTS: NestedList = { name: "events", first: 20, selection: "id createdAt action message appTitle attributeToApp attributeToUser criticalAlert" };
-const RESOURCE_PUBLICATIONS: NestedList = {
-  name: "resourcePublicationsV2",
-  args: "onlyPublished: false",
-  first: 20,
-  selection: "isPublished publishDate publication { id catalog { id title } }",
-};
-const UNPUBLISHED_PUBLICATIONS: NestedList = { name: "unpublishedPublications", first: 20, selection: "id catalog { id title } " };
+const PRODUCT_PARENTS: NestedList = { name: "productParents", first: 10, selection: "id handle" };
+const COMBINED_LISTING_CHILDREN: NestedList = { name: "combinedListingChildren", first: 20, selection: "createdAt product { id handle } parentVariant { id title }" };
+const EVENTS: NestedList = { name: "events", first: 10, selection: EVENT };
+// Publications: resourcePublicationsV2 returns app catalogs unless asked for another catalog type, so each type is its own list.
+const PUBLICATION = "isPublished publishDate publication { id catalog { __typename id title status } }";
+const RESOURCE_PUBLICATIONS: NestedList = { name: "resourcePublicationsV2", args: "onlyPublished: false", first: 5, selection: PUBLICATION };
+const CATALOG_PUBLICATIONS: NestedList[] = [
+  ["marketPublications", "MARKET"],
+  ["companyLocationPublications", "COMPANY_LOCATION"],
+  ["noCatalogPublications", "NONE"],
+].map(([alias, type]) => ({ alias, name: "resourcePublicationsV2", args: `onlyPublished: false, catalogType: ${type}`, first: 5, selection: PUBLICATION }));
+const LEGACY_PUBLICATIONS: NestedList = { name: "resourcePublications", args: "onlyPublished: false", first: 5, selection: PUBLICATION };
+const UNPUBLISHED_PUBLICATIONS: NestedList = { name: "unpublishedPublications", first: 5, selection: "id catalog { __typename id title status }" };
+const PUBLICATION_LISTS = [RESOURCE_PUBLICATIONS, ...CATALOG_PUBLICATIONS, LEGACY_PUBLICATIONS, UNPUBLISHED_PUBLICATIONS];
+const publications = () =>
+  `availablePublicationsCount @include(if: $publications) { count precision }
+  resourcePublicationsCount @include(if: $publications) { count precision }
+  ${PUBLICATION_LISTS.map((l) => page(l, { directive: "@include(if: $publications)" })).join("\n")}`;
 const SELLING_PLANS: NestedList = {
   name: "sellingPlans",
   first: 10,
@@ -166,50 +208,85 @@ const SELLING_PLANS: NestedList = {
 };
 const SELLING_PLAN_GROUPS: NestedList = {
   name: "sellingPlanGroups",
-  first: 10,
+  first: 5,
   selection: `id createdAt name merchantCode description summary options position appId ${page(SELLING_PLANS)}`,
 };
-const VARIANT_MEDIA: NestedList = { name: "media", first: 1, selection: "id createdAt alt preview { image { id url } }" };
+const VARIANT_MEDIA: NestedList = { name: "media", first: 1, selection: MEDIA_FIELDS };
 const VARIANT_METAFIELDS: NestedList = { name: "metafields", first: 10, selection: METAFIELD_FIELDS };
+const VARIANT_BARCODES: NestedList = { name: "barcodes", first: 5, selection: "createdAt type value" };
+const VARIANT_EVENTS: NestedList = { name: "events", first: 5, selection: EVENT };
+const VARIANT_PARENTS: NestedList = { name: "productParents", first: 5, selection: "id handle" };
+const VARIANT_COMPONENTS: NestedList = {
+  name: "productVariantComponents",
+  first: 10,
+  selection: "id quantity productVariant { id sku title product { id handle } }",
+};
+// The groups themselves are read in full on the product.
+const VARIANT_SELLING_PLAN_GROUPS: NestedList = { name: "sellingPlanGroups", first: 5, selection: "id name" };
+const HS_CODES: NestedList = { name: "countryHarmonizedSystemCodes", first: 10, selection: "countryCode harmonizedSystemCode" };
+// Quantity names Shopify defines for inventory states.
+const QUANTITY_NAMES = '["available", "committed", "damaged", "incoming", "on_hand", "quality_control", "reserved", "safety_stock"]';
+const INVENTORY_LEVELS: NestedList = {
+  name: "inventoryLevels",
+  first: 5,
+  selection: `id createdAt updatedAt isActive canDeactivate deactivationAlert ${LOCATION}
+    quantities(names: ${QUANTITY_NAMES}) { name quantity updatedAt }`,
+};
 const VARIANTS: NestedList = {
   name: "variants",
-  first: 100,
-  selection: `id legacyResourceId createdAt updatedAt title sku barcode price compareAtPrice taxable inventoryPolicy position requiresComponents
-    showUnitPrice unitPriceMeasurement { measuredType quantityUnit quantityValue referenceUnit referenceValue }
+  first: 5,
+  selection: `id legacyResourceId createdAt updatedAt title displayName sku barcode price compareAtPrice taxable inventoryPolicy position
+    requiresComponents availableForSale inventoryQuantity sellableOnlineQuantity
+    showUnitPrice unitPrice { ${MONEY_V2} } unitPriceMeasurement { measuredType quantityUnit quantityValue referenceUnit referenceValue }
     selectedOptions { name value }
+    deliveryProfile @include(if: $shipping) { id name default }
+    sellingPlanGroupsCount @include(if: $sellingPlans) { count precision }
+    ${page(VARIANT_SELLING_PLAN_GROUPS, { directive: "@include(if: $sellingPlans)" })}
+    ${publications()}
     ${page(VARIANT_MEDIA)}
+    ${page(VARIANT_BARCODES)}
+    ${page(VARIANT_EVENTS)}
+    ${page(VARIANT_PARENTS)}
+    ${page(VARIANT_COMPONENTS)}
     inventoryItem {
-      id legacyResourceId createdAt updatedAt requiresShipping tracked measurement { id weight { value unit } }
-      countryCodeOfOrigin provinceCodeOfOrigin harmonizedSystemCode unitCost { amount currencyCode }
+      id legacyResourceId createdAt updatedAt sku requiresShipping tracked duplicateSkuCount inventoryHistoryUrl
+      measurement { id weight { value unit } } trackedEditable { locked reason } locationsCount { count precision }
+      countryCodeOfOrigin provinceCodeOfOrigin harmonizedSystemCode unitCost { ${MONEY_V2} }
+      ${page(HS_CODES)}
+      ${page(INVENTORY_LEVELS, { directive: "@include(if: $inventory)" })}
     }
     ${page(VARIANT_METAFIELDS)}`,
 };
 const PRODUCT_LISTS: ListPath[] = [
-  ...on("Product", MEDIA, PRODUCT_COLLECTIONS, BUNDLE_COMPONENTS, PRODUCT_COMPONENTS, PRODUCT_PARENTS, EVENTS, RESOURCE_PUBLICATIONS, UNPUBLISHED_PUBLICATIONS),
+  ...on("Product", MEDIA, PRODUCT_COLLECTIONS, BUNDLE_COMPONENTS, PRODUCT_COMPONENTS, PRODUCT_PARENTS, EVENTS, ...PUBLICATION_LISTS),
   { path: "combinedListing.combinedListingChildren", owner: "Product", list: COMBINED_LISTING_CHILDREN },
   ...on("Product", SELLING_PLAN_GROUPS),
   { path: "sellingPlanGroups[].sellingPlans", owner: "SellingPlanGroup", list: SELLING_PLANS },
   ...on("Product", VARIANTS),
-  { path: "variants[].media", owner: "ProductVariant", list: VARIANT_MEDIA },
-  { path: "variants[].metafields", owner: "ProductVariant", list: VARIANT_METAFIELDS },
+  ...[VARIANT_SELLING_PLAN_GROUPS, ...PUBLICATION_LISTS, VARIANT_MEDIA, VARIANT_BARCODES, VARIANT_EVENTS, VARIANT_PARENTS, VARIANT_COMPONENTS, VARIANT_METAFIELDS].map(
+    (list) => ({ path: `variants[].${list.alias ?? list.name}`, owner: "ProductVariant", list }),
+  ),
+  { path: "variants[].inventoryItem.countryHarmonizedSystemCodes", owner: "ProductVariant", list: HS_CODES },
+  { path: "variants[].inventoryItem.inventoryLevels", owner: "ProductVariant", list: INVENTORY_LEVELS },
   ...on("Product", METAFIELD_LIST),
 ];
 
-// shortcut: page sizes keep each query under Shopify's 1000-point cost limit (products: 918 at 4 per page, with publications and selling plans),
-// so big catalogs mean many requests; nested lists past their first page cost one request per extra page.
-// Every Product field is read except deprecated ones and those that need an argument (translations, contextualPricing,
-// publishedInContext, publishedOnPublication, inCollection, variantsInCollection, metafield, restrictedForResource),
-// and the pagination cursor. IDs and timestamps go to each record's details, not its compared fields.
-// shortcut: shipping profiles need read_shipping, which the app doesn't have.
+// shortcut: page sizes keep each query under Shopify's 1000-point cost limit, so big catalogs mean many requests;
+// nested lists past their first page cost one request per extra page.
+// Every non-deprecated field of Product, ProductVariant, InventoryItem and media is read, except those that need an
+// argument per store context (translations, contextualPricing, publishedInContext, publishedOnPublication, inCollection,
+// variantsInCollection(Count), metafield, restrictedForResource, inventoryLevel), pagination cursors, links back to the
+// product, and the taxonomy's own attribute definitions. IDs and timestamps go to each record's details, not its fields.
+// Stock levels need read_inventory, shipping profiles read_shipping, staff read_users: each is read once every store can.
 const PRODUCTS = `#graphql
-  query CompareProducts($after: String, $publications: Boolean!, $sellingPlans: Boolean!) {
-    products(first: 4, after: $after) {
+  query CompareProducts($after: String, $publications: Boolean!, $sellingPlans: Boolean!, $users: Boolean!, $locations: Boolean!, $inventory: Boolean!, $shipping: Boolean!) {
+    products(first: 1, after: $after) {
       nodes {
         id legacyResourceId createdAt updatedAt publishedAt
         handle title description descriptionHtml vendor productType status tags templateSuffix isGiftCard
         giftCardTemplateSuffix requiresSellingPlan combinedListingRole onlineStoreUrl onlineStorePreviewUrl
         hasOnlyDefaultVariant hasOutOfStockVariants hasVariantsThatRequiresComponents totalInventory tracksInventory
-        category { id name fullName isArchived level }
+        category { id name fullName isArchived level isLeaf isRoot parentId ancestorIds childrenIds }
         seo { title description }
         giftCardSettings { crossCurrencyRedeemable issuanceCurrency }
         priceRangeV2 { minVariantPrice { amount currencyCode } maxVariantPrice { amount currencyCode } }
@@ -219,9 +296,9 @@ const PRODUCTS = `#graphql
         productComponentsCount { count precision }
         options {
           id createdAt name position values linkedMetafield { namespace key }
-          optionValues { id name linkedMetafieldValue swatch { color image { id image { id url } } } }
+          optionValues { id name hasVariants linkedMetafieldValue swatch { color image { id alt image { ${IMAGE} } } } }
         }
-        featuredMedia { id createdAt alt mediaContentType preview { image { id url } } }
+        featuredMedia { ${MEDIA_FIELDS} }
         ${page(MEDIA)}
         ${page(PRODUCT_COLLECTIONS)}
         ${page(BUNDLE_COMPONENTS)}
@@ -229,12 +306,9 @@ const PRODUCTS = `#graphql
         ${page(PRODUCT_COMPONENTS)}
         ${page(PRODUCT_PARENTS)}
         combinedListing { parentProduct { id handle } ${page(COMBINED_LISTING_CHILDREN)} }
-        feedback { summary details { app { id title } state messages { field message } } }
+        feedback { summary details { app { id title } state feedbackGeneratedAt link { label url } messages { field message } } }
         ${page(EVENTS)}
-        availablePublicationsCount @include(if: $publications) { count precision }
-        resourcePublicationsCount @include(if: $publications) { count precision }
-        ${page(RESOURCE_PUBLICATIONS, { directive: "@include(if: $publications)" })}
-        ${page(UNPUBLISHED_PUBLICATIONS, { directive: "@include(if: $publications)" })}
+        ${publications()}
         sellingPlanGroupsCount @include(if: $sellingPlans) { count precision }
         ${page(SELLING_PLAN_GROUPS, { directive: "@include(if: $sellingPlans)" })}
         ${page(VARIANTS)}
@@ -565,13 +639,9 @@ const SHOP_METAFIELDS = `#graphql
 const ADDRESS = `id createdAt firstName lastName name company address1 address2 city province provinceCode zip country countryCodeV2 phone
   formatted formattedArea latitude longitude coordinatesValidated timeZone validationResultSummary`;
 const MONEY = `shopMoney { amount currencyCode } presentmentMoney { amount currencyCode }`;
-const MONEY_V2 = `amount currencyCode`;
 const TAX_LINE = `channelLiable priceSet { ${MONEY} } rate ratePercentage source title`;
 const STAFF = "staffMember @include(if: $users) { id name }";
 const APP = "app { id title }";
-// Locations need read_locations (or read_inventory / read_markets_home); without it Shopify refuses the whole query.
-const LOCATION_REF = "@include(if: $locations) { id name }";
-const LOCATION = `location ${LOCATION_REF}`;
 const LINE_ITEM_REF = "lineItem { id name sku }";
 const DISCOUNT_APPLICATION = `__typename allocationMethod index targetSelection targetType
   value { __typename ... on MoneyV2 { ${MONEY_V2} } ... on PricingPercentageValue { percentage } }
@@ -604,13 +674,6 @@ const MARKETING_EVENT = `id type remoteId startedAt endedAt scheduledToEndAt man
   sourceAndMedium channelHandle utmCampaign utmMedium utmSource ${APP}`;
 const CUSTOMER_VISIT = `id occurredAt landingPage landingPageHtml referralCode referralInfoHtml referrerUrl source sourceDescription sourceType
   utmParameters { campaign content medium source term } marketingEvent { ${MARKETING_EVENT} }`;
-const EVENT = `__typename id createdAt action message appTitle attributeToApp attributeToUser criticalAlert
-  ... on BasicEvent { additionalContent additionalData arguments hasAdditionalContent secondaryMessage subjectType basicAuthor: author }
-  ... on CommentEvent {
-    rawMessage edited canEdit canDelete author @include(if: $users) { id name }
-    attachments { id name fileExtension size url image { url } }
-    embed { __typename ... on Node { id } }
-  }`;
 const IDS = "id";
 
 const LINE_ITEM_FIELDS = `id createdAt name title sku quantity currentQuantity nonFulfillableQuantity refundableQuantity unfulfilledQuantity
@@ -1009,6 +1072,12 @@ const ORDER_GATES = {
   mandates: "{ orders(first: 10) { nodes { paymentCollectionDetails { vaultedPaymentMethods { id } } } } }",
   locations: "{ locations(first: 1) { nodes { id } } }",
 };
+const PRODUCT_GATES = {
+  users: ORDER_GATES.users,
+  locations: ORDER_GATES.locations,
+  inventory: "{ inventoryItems(first: 1) { nodes { inventoryLevels(first: 1) { nodes { id } } } } }",
+  shipping: "{ deliveryProfiles(first: 1) { nodes { id } } }",
+};
 const CUSTOMER_GATES = {
   users: ORDER_GATES.users,
   paymentMethods: "{ customers(first: 10) { nodes { paymentMethods(first: 1) { nodes { id } } } } }",
@@ -1053,7 +1122,11 @@ export const RESOURCES: Resource[] = [
     key: byHandle,
     lists: PRODUCT_LISTS,
     // Like rollouts: read these only once every store has the scope, so both sides of a compare match.
-    variables: async () => ({ publications: await allStoresHave("read_publications"), sellingPlans: await allStoresHave("read_purchase_options") }),
+    variables: async () => ({
+      publications: await allStoresHave("read_publications"),
+      sellingPlans: await allStoresHave("read_purchase_options"),
+      ...(await gates(PRODUCT_GATES)()),
+    }),
   },
   {
     id: "collections",
