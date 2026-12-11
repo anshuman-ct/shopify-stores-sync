@@ -645,10 +645,11 @@ export function mailingAddress(f: Fields, p: string) {
 
 // What apply writes, and so what it checks: the rest of a product (counts, prices Shopify works out, stock, events,
 // publications, bundles, ...) is Shopify's, or not applied yet.
-// shortcut: media, variant images and swatches are CDN files (file:<name>) and a PR doesn't carry the source store's
-// file URLs; sales-channel publishing and stock levels aren't applied. Add them in admin.
+// shortcut: variant images, swatches, uploaded videos and 3D models aren't applied, nor sales-channel publishing and
+// stock levels. Add them in admin.
 export const PRODUCT_WRITTEN = new RegExp(
   [
+    "^(media\\[.+?\\]|featuredMedia)\\.(alt|mediaContentType|image\\.url|originUrl)$|^mediaCount\\.count$",
     "^(title|handle|descriptionHtml|vendor|productType|status|tags|templateSuffix|isGiftCard|giftCardTemplateSuffix|requiresSellingPlan)$",
     "^(category\\.(name|fullName)|seo\\.(title|description))$",
     "^metafields\\[",
@@ -658,6 +659,78 @@ export const PRODUCT_WRITTEN = new RegExp(
     "^variants\\[.+?\\]\\.inventoryItem\\.(tracked|requiresShipping|unitCost\\.amount|countryCodeOfOrigin|provinceCodeOfOrigin|harmonizedSystemCode|measurement\\.weight\\.(value|unit))$",
   ].join("|"),
 );
+
+type ProductMedia = {
+  id: string;
+  alt: string | null;
+  mediaContentType: string;
+  status: string;
+  image?: { url: string } | null;
+  originalSource?: { url: string } | null;
+  originUrl?: string;
+};
+
+/** A product's media in `store`, by handle (null when the store has no such product). */
+async function productMedia(store: string, handle: string): Promise<ProductMedia[] | null> {
+  const d = await gql<{ p: { media: { nodes: ProductMedia[] } } | null }>(
+    store,
+    `query($h: String!) { p: productByIdentifier(identifier: {handle: $h}) {
+      media(first: 250) { nodes { id alt mediaContentType status ... on MediaImage { image { url } originalSource { url } } ... on ExternalVideo { originUrl } } }
+    } }`,
+    { h: handle },
+  );
+  return d.p?.media.nodes ?? null;
+}
+
+/** How the snapshot names a media item's file: file:<name> for an image, its own URL for an external video. */
+const mediaFile = (store: string, m: ProductMedia) =>
+  m.mediaContentType === "EXTERNAL_VIDEO" ? (m.originUrl ?? null) : m.image ? storeNeutral({ url: m.image.url }, new Map(), store).url : null;
+
+/**
+ * FileSetInputs for the product's media, in order, when the PR changes them. Media the target product already has are
+ * kept by ID. A new image comes from the same product (by handle) on another store in STORES that has that file, the
+ * store it was promoted from: a PR records only file:<name>. Shopify downloads it from there.
+ */
+async function productFiles(shop: string, item: ChangeItem, exists: boolean) {
+  const f = item.after.fields;
+  if (!changedFields(item).some((k) => /^(media\[|featuredMedia\.|mediaCount\.)/.test(k))) return undefined;
+  const existing = exists ? ((await productMedia(shop, item.key)) ?? []) : [];
+  let others: { store: string; media: ProductMedia[] }[] | undefined;
+  const files = [];
+  for (const k of itemKeys(f, "media").sort(byIndex)) {
+    const p = `media[${k}].`;
+    const [type, alt] = [f[`${p}mediaContentType`], f[`${p}alt`]];
+    const file = type === "EXTERNAL_VIDEO" ? f[`${p}originUrl`] : f[`${p}image.url`];
+    if (type !== "IMAGE" && type !== "EXTERNAL_VIDEO") throw new Error(`${type} product media can't be applied yet; add it in admin`);
+    const have = existing.find((m) => mediaFile(shop, m) === file);
+    if (have) files.push({ id: have.id, alt });
+    else if (type === "EXTERNAL_VIDEO") files.push({ originalSource: file, alt, contentType: "EXTERNAL_VIDEO" });
+    else {
+      others ??= await Promise.all(
+        listStores()
+          .filter((s) => s !== shop)
+          .map(async (store) => ({ store, media: (await productMedia(store, item.key).catch(() => null)) ?? [] })),
+      );
+      // The original upload, not the CDN image: the CDN can serve another format (a PNG as JPEG), renaming the copy.
+      const url = others.flatMap(({ store, media }) => media.filter((m) => m.originalSource && mediaFile(store, m) === file).map((m) => m.originalSource!.url))[0];
+      if (!url || !file) throw new Error(`${file} isn't on product ${item.key} in any other store to copy it from`);
+      files.push({ originalSource: url, filename: file.slice("file:".length), alt, contentType: "IMAGE" });
+    }
+  }
+  return files;
+}
+
+/** Waits for Shopify to finish processing the product's media, which it downloads after productSet returns. */
+async function waitForMedia(shop: string, handle: string) {
+  for (let i = 0; i < 30; i++) {
+    const media = (await productMedia(shop, handle)) ?? [];
+    const failed = media.filter((m) => m.status === "FAILED");
+    if (failed.length) throw new Error(`Shopify couldn't process ${failed.length} media file(s); check the product in admin`);
+    if (media.every((m) => m.status === "READY")) return;
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  throw new Error("media still processing after a minute; check the product in admin");
+}
 
 /** Taxonomy category IDs are the same in every store; find it by its full name. */
 async function categoryId(shop: string, name: string | null, fullName: string | null): Promise<string | null> {
@@ -680,6 +753,7 @@ async function productInput(shop: string, item: ChangeItem, target: TargetProduc
     [/^combinedListing/, "combined listings"],
     [/^sellingPlanGroups\[/, "selling plans"],
     [/^options\[.+?\]\.linkedMetafield\./, "options linked to metafields"],
+    [/^variants\[.+?\]\.media\[/, "variant images"],
   ]);
   // productSet deletes variants it isn't sent; the snapshot holds every variant, so this sends them all.
   const variantKeys = itemKeys(f, "variants");
@@ -766,6 +840,7 @@ async function productInput(shop: string, item: ChangeItem, target: TargetProduc
     metafields: await metafieldInputs(shop, item),
     productOptions,
     variants,
+    files: await productFiles(shop, item, !!target),
   };
 }
 
@@ -784,9 +859,10 @@ const productWriter: Writer = {
         }`,
         { input, identifier: target ? { id: target.id } : null },
       );
+      if (input.files?.length) await waitForMedia(shop, item.key);
     }
     const written = changedFields(item).filter((k) => PRODUCT_WRITTEN.test(k)).join(", ");
-    return target ? written : `${written} (created without images, stock or sales channels; add them in admin)`;
+    return target ? written : `${written} (created without stock or sales channels; add them in admin)`;
   },
 };
 
