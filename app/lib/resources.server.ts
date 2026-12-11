@@ -569,7 +569,9 @@ const MONEY_V2 = `amount currencyCode`;
 const TAX_LINE = `channelLiable priceSet { ${MONEY} } rate ratePercentage source title`;
 const STAFF = "staffMember @include(if: $users) { id name }";
 const APP = "app { id title }";
-const LOCATION = "location { id name }";
+// Locations need read_locations (or read_inventory / read_markets_home); without it Shopify refuses the whole query.
+const LOCATION_REF = "@include(if: $locations) { id name }";
+const LOCATION = `location ${LOCATION_REF}`;
 const LINE_ITEM_REF = "lineItem { id name sku }";
 const DISCOUNT_APPLICATION = `__typename allocationMethod index targetSelection targetType
   value { __typename ... on MoneyV2 { ${MONEY_V2} } ... on PricingPercentageValue { percentage } }
@@ -747,7 +749,7 @@ const EXCHANGE_LINE_ITEMS: NestedList = {
 const REVERSE_FULFILLMENT_ORDER_LINE_ITEMS: NestedList = {
   name: "lineItems",
   first: 10,
-  selection: "id createdAt totalQuantity fulfillmentLineItem { id lineItem { id name sku } } dispositions { id type quantity location { id name } }",
+  selection: `id createdAt totalQuantity fulfillmentLineItem { id lineItem { id name sku } } dispositions { id type quantity ${LOCATION} }`,
 };
 const REVERSE_DELIVERIES: NestedList = { name: "reverseDeliveries", first: 2, selection: "id createdAt" };
 const REVERSE_FULFILLMENT_ORDERS: NestedList = {
@@ -767,7 +769,7 @@ const RETURNS: NestedList = {
 
 // shortcut: without read_all_orders Shopify returns only the last 60 days of orders; request it when older orders matter.
 const ORDERS = `#graphql
-  query CompareOrders($after: String, $users: Boolean!, $payments: Boolean!, $subscriptions: Boolean!, $returns: Boolean!, $fulfillmentOrders: Boolean!, $paymentTerms: Boolean!, $mandates: Boolean!) {
+  query CompareOrders($after: String, $users: Boolean!, $payments: Boolean!, $subscriptions: Boolean!, $returns: Boolean!, $fulfillmentOrders: Boolean!, $paymentTerms: Boolean!, $mandates: Boolean!, $locations: Boolean!) {
     orders(first: 1, after: $after) {
       nodes {
         id legacyResourceId createdAt updatedAt processedAt closedAt cancelledAt cancelReason name number confirmationNumber
@@ -788,7 +790,7 @@ const ORDERS = `#graphql
         merchantOfRecordApp { id name }
         attribution { displayName handle icon }
         publication { id catalog { title } }
-        retailLocation { id name }
+        retailLocation ${LOCATION_REF}
         ${STAFF}
         shippingAddress { ${ADDRESS} }
         billingAddress { ${ADDRESS} }
@@ -927,10 +929,10 @@ const STORE_CREDIT_ACCOUNTS: NestedList = {
   selection: `id createdAt balance { ${MONEY_V2} } ${page(STORE_CREDIT_TRANSACTIONS)}`,
 };
 const SUBSCRIPTION_CONTRACTS: NestedList = { name: "subscriptionContracts", first: 5, selection: "id status createdAt nextBillingDate" };
-const CONSENT = "state optInLevel collectedFrom updatedAt sourceLocation { id name }";
+const CONSENT = `state optInLevel collectedFrom updatedAt sourceLocation ${LOCATION_REF}`;
 // shortcut: per customer, the first 50 come per page; each extra page of a nested list is one more request.
 const CUSTOMERS = `#graphql
-  query CompareCustomers($after: String, $users: Boolean!, $paymentMethods: Boolean!, $storeCredit: Boolean!, $subscriptions: Boolean!, $merge: Boolean!, $customerEdit: Boolean!) {
+  query CompareCustomers($after: String, $users: Boolean!, $paymentMethods: Boolean!, $storeCredit: Boolean!, $subscriptions: Boolean!, $merge: Boolean!, $customerEdit: Boolean!, $locations: Boolean!) {
     customers(first: 50, after: $after) {
       nodes {
         id legacyResourceId createdAt updatedAt displayName firstName lastName note tags state verifiedEmail taxExempt taxExemptions locale
@@ -940,7 +942,7 @@ const CUSTOMERS = `#graphql
           emailAddress marketingState marketingOptInLevel marketingUpdatedAt openTrackingLevel validFormat
           # These two need write_customers and the create_and_edit_customers permission.
           marketingUnsubscribeUrl @include(if: $customerEdit) openTrackingUrl @include(if: $customerEdit)
-          sourceLocation { id name }
+          sourceLocation ${LOCATION_REF}
         }
         # marketingState, marketingOptInLevel and marketingUpdatedAt are deprecated here, but apply copies consent from them.
         defaultPhoneNumber {
@@ -1005,6 +1007,7 @@ const ORDER_GATES = {
   fulfillmentOrders: "{ orders(first: 10) { nodes { fulfillmentOrders(first: 1) { nodes { id } } } } }",
   paymentTerms: "{ orders(first: 10) { nodes { paymentTerms { id } } } }",
   mandates: "{ orders(first: 10) { nodes { paymentCollectionDetails { vaultedPaymentMethods { id } } } } }",
+  locations: "{ locations(first: 1) { nodes { id } } }",
 };
 const CUSTOMER_GATES = {
   users: ORDER_GATES.users,
@@ -1014,6 +1017,7 @@ const CUSTOMER_GATES = {
   subscriptions: "{ customers(first: 10) { nodes { subscriptionContracts(first: 1) { nodes { id } } } } }",
   merge: "{ customers(first: 10) { nodes { mergeable { isMergeable } } } }",
   customerEdit: "{ customers(first: 10) { nodes { defaultEmailAddress { marketingUnsubscribeUrl openTrackingUrl } } } }",
+  locations: ORDER_GATES.locations,
 };
 
 /**
