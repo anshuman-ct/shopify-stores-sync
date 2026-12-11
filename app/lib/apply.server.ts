@@ -4,6 +4,7 @@
 // later edit. Then it's written and read back. Nothing is ever deleted.
 import { fetchDefinitions, fetchEntries, gql, listStores } from "./stores.server.ts";
 import { definitionEntries } from "./definitions.ts";
+import { storeNeutral } from "./flatten.ts";
 import { RESOURCES, completeLists, fetchResource, page, type NestedList } from "./resources.server.ts";
 import { sameFields, type ChangeItem, type ChangeSet } from "./changeset.ts";
 import { HANDLE_FIELD, type Entry } from "./metaobject-diff.ts";
@@ -247,6 +248,30 @@ async function metafieldInputs(shop: string, item: ChangeItem, prefix = "") {
   return inputs;
 }
 
+/**
+ * The record's image for an input, when the PR changes it. A PR records an image only as file:<name>, so its address
+ * comes from the same record (`label`, e.g. Collection:summer) on another store in STORES that has that file: the store
+ * it was promoted from. Shopify downloads it from there.
+ */
+async function imageFrom(shop: string, item: ChangeItem, label: string): Promise<{ url: string; altText: string | null } | undefined> {
+  if (!changedFields(item).some((k) => k.startsWith("image."))) return undefined;
+  const file = item.after.fields["image.url"];
+  // shortcut: removing an image needs a null input whose shape isn't settled; remove it in admin.
+  if (!file) throw new Error("removing an image isn't applied yet; remove it in admin");
+  for (const store of listStores().filter((s) => s !== shop)) {
+    const id = await resolveLabel(store, label).catch(() => null);
+    if (!id) continue;
+    const d = await gql<{ n: { image?: { url: string } | null } | null }>(
+      store,
+      `query($id: ID!) { n: node(id: $id) { ... on Collection { image { url } } ... on Article { image { url } } } }`,
+      { id },
+    );
+    const url = d.n?.image?.url;
+    if (url && storeNeutral({ url }, new Map(), store).url === file) return { url, altText: item.after.fields["image.altText"] };
+  }
+  throw new Error(`${file} isn't on ${label} in any other store to copy it from`);
+}
+
 async function redirectId(shop: string, path: string): Promise<string> {
   const d = await gql<{ r: { nodes: { id: string; path: string }[] } }>(
     shop,
@@ -299,9 +324,9 @@ const blogWriter = contentWriter("blog", (shop, key) => resolveLabel(shop, `Blog
 }));
 
 const articleWriter = contentWriter("article", (shop, key) => resolveLabel(shop, `Article:${key}`), async (shop, f, item) => {
-  // shortcut: article images are CDN files (file:<name>); applying them needs read_files to find the file in the target.
-  if (changedFields(item).some((k) => k.startsWith("image."))) throw new Error("article images can't be applied yet");
+  const image = await imageFrom(shop, item, `Article:${item.key}`);
   return {
+    ...(image ? { image } : {}),
     blogId: await resolveLabel(shop, `Blog:${f["blog.handle"]}`),
     title: f.title,
     handle: f.handle,
@@ -539,10 +564,9 @@ const collectionWriter: Writer = {
     if (Object.keys(f).some((k) => k.startsWith("ruleSet."))) {
       throw new Error("this record predates collection sources (API 2026-10); take a new snapshot and raise the PR again");
     }
-    // shortcut: collection images are CDN files (file:<name>); applying them needs the source store's file URL.
-    if (changed.some((k) => k.startsWith("image."))) throw new Error("collection images can't be applied yet");
-
+    const image = await imageFrom(shop, item, `Collection:${item.key}`);
     const input = {
+      ...(image ? { image: { src: image.url, altText: image.altText } } : {}),
       title: f.title,
       handle: f.handle,
       descriptionHtml: html(shop, f.descriptionHtml),
