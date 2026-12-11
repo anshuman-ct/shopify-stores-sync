@@ -66,20 +66,44 @@ async function getAccess(shop: string) {
 }
 
 export async function gql<T>(shop: string, query: string, variables: object): Promise<T> {
-  const res = await fetch(`https://${shop}/admin/api/${API_VERSION}/graphql.json`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Shopify-Access-Token": await getToken(shop),
-    },
-    body: JSON.stringify({ query, variables }),
-  });
-  const json = await res.json();
-  // shortcut: no retry on THROTTLED, fine for a few hundred entries; add backoff if compares get large.
-  if (!res.ok || json.errors) {
-    throw new Error(`${shop}: ${JSON.stringify(json.errors ?? json)}`);
+  for (let attempt = 1; ; attempt++) {
+    const res = await fetch(`https://${shop}/admin/api/${API_VERSION}/graphql.json`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Shopify-Access-Token": await getToken(shop),
+      },
+      body: JSON.stringify({ query, variables }),
+    });
+    const json = await res.json();
+    const bucket = json?.extensions?.cost?.throttleStatus?.maximumAvailable;
+    if (bucket) buckets.set(shop, bucket);
+    const wait = throttleWaitMs(json);
+    // Sections load side by side, so their queries can outrun the store's rate limit: wait for it to refill.
+    if ((wait !== null || res.status === 429) && attempt < 20) {
+      await new Promise((r) => setTimeout(r, wait ?? 2000));
+      continue;
+    }
+    if (!res.ok || json.errors) {
+      throw new Error(`${shop}: ${JSON.stringify(json.errors ?? json)}`);
+    }
+    return json.data;
   }
-  return json.data;
+}
+
+const buckets = new Map<string, number>();
+/** Requests to send to `shop` at once: about one per 1000 points of its rate limit (2000 on most plans, more on Plus and dev stores). */
+export function parallelism(shop: string): number {
+  return Math.max(1, Math.min(10, Math.floor((buckets.get(shop) ?? 1000) / 1000)));
+}
+
+/** How long until the store's rate limit has room for this query again, or null if it wasn't throttled. */
+export function throttleWaitMs(json: { errors?: { extensions?: { code?: string } }[]; extensions?: { cost?: { requestedQueryCost?: number; throttleStatus?: { currentlyAvailable: number; restoreRate: number } } } }): number | null {
+  if (!json?.errors?.some((e) => e.extensions?.code === "THROTTLED")) return null;
+  const cost = json.extensions?.cost;
+  const t = cost?.throttleStatus;
+  if (!t || !cost?.requestedQueryCost) return 1000;
+  return Math.max(500, Math.ceil(((cost.requestedQueryCost - t.currentlyAvailable) / t.restoreRate) * 1000) + 200);
 }
 
 type RawField = { key: string; type: string; value: string | null };

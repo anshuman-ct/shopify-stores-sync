@@ -4,7 +4,7 @@
 import type { Entry } from "./metaobject-diff.ts";
 import { flatten, gidsIn, storeNeutral } from "./flatten.ts";
 import { detailsOf } from "./snapshot.ts";
-import { gql, hasScope, listStores, paginate, resolveReferences } from "./stores.server.ts";
+import { gql, hasScope, listStores, paginate, parallelism, resolveReferences } from "./stores.server.ts";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Node = Record<string, any>;
@@ -19,6 +19,9 @@ export type Resource = {
   /** Connection query taking `$after`, and its root field. */
   query?: string;
   root?: string;
+  /** Set when the query reads one record per page (all a full record fits in the cost limit): the records' type, so
+   * they're read by ID, many at once, instead of page after page (see fetchEach). */
+  type?: string;
   /** For data that isn't a top-level connection (shop metafields). */
   load?: (shop: string) => Promise<Node[]>;
   /** Extra query variables, worked out per compare. */
@@ -1120,6 +1123,7 @@ export const RESOURCES: Resource[] = [
     scope: "read_products",
     query: PRODUCTS,
     root: "products",
+    type: "Product",
     key: byHandle,
     lists: PRODUCT_LISTS,
     // Like rollouts: read these only once every store has the scope, so both sides of a compare match.
@@ -1188,6 +1192,7 @@ export const RESOURCES: Resource[] = [
     scope: "read_orders",
     query: ORDERS,
     root: "orders",
+    type: "Order",
     key: (n) => n.name,
     lists: ORDER_LISTS,
     variables: gates(ORDER_GATES),
@@ -1218,10 +1223,45 @@ export const RESOURCES: Resource[] = [
   },
 ];
 
+/** `query` (one record per page of `root`) turned into a read of the records with the IDs in `$ids`. */
+export function byIdQuery(query: string, root: string, type: string): string {
+  const head = `${root}(first: 1, after: $after) {`;
+  const tail = "pageInfo { hasNextPage endCursor }";
+  if (!query.includes("$after: String") || !query.includes(head) || query.lastIndexOf(tail) < query.indexOf(head)) {
+    throw new Error(`${root}: query isn't one record per page`);
+  }
+  const at = query.indexOf(head);
+  const body = query.slice(at + head.length).replace(/^(\s*)nodes \{/, `$1... on ${type} {`);
+  const cut = body.lastIndexOf(tail);
+  return (query.slice(0, at).replace("$after: String", "$ids: [ID!]!") + "nodes(ids: $ids) {" + body.slice(0, cut) + body.slice(cut + tail.length));
+}
+
+/** Lists the IDs cheaply, then reads the records several at a time, as many as the store's rate limit allows. */
+async function fetchEach(shop: string, r: Resource, variables: Record<string, unknown>, complete: (n: Node) => Promise<void>): Promise<Node[]> {
+  const ids = await paginate<{ id: string }>(shop, `query Ids($after: String) { ${r.root}(first: 250, after: $after) { nodes { id } pageInfo { hasNextPage endCursor } } }`, {}, r.root!);
+  const one = byIdQuery(r.query!, r.root!, r.type!);
+  const out: Node[] = [];
+  let next = 0;
+  const worker = async () => {
+    while (next < ids.length) {
+      const i = next++;
+      const d = await gql<{ nodes: Node[] }>(shop, one, { ...variables, ids: [ids[i].id] });
+      if (d.nodes[0]) await complete((out[i] = d.nodes[0]));
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(ids.length, parallelism(shop)) }, worker));
+  return out.filter(Boolean);
+}
+
 export async function fetchResource(shop: string, r: Resource): Promise<Entry[]> {
   const variables = (await r.variables?.()) ?? {};
-  const nodes = r.load ? await r.load(shop) : await paginate<Node>(shop, r.query!, variables, r.root!);
-  for (const n of nodes) await completeLists(n, r.lists ?? [], (query, vars) => gql(shop, query, vars), variables);
+  const complete = (n: Node) => completeLists(n, r.lists ?? [], (query, vars) => gql(shop, query, vars), variables);
+  const nodes = r.load
+    ? await r.load(shop)
+    : r.type
+      ? await fetchEach(shop, r, variables, complete)
+      : await paginate<Node>(shop, r.query!, variables, r.root!);
+  if (!r.type) for (const n of nodes) await complete(n);
   const raw = nodes.map((n) => {
     const value = r.unwrap ? r.unwrap(n) : n;
     return { key: r.key(n) || null, fields: flatten(value), all: flatten(value, "", {}, new Set()) };

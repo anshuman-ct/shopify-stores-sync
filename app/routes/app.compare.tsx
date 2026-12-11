@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import type { ActionFunctionArgs, HeadersFunction, LoaderFunctionArgs } from "react-router";
-import { useFetcher, useLoaderData, useNavigation, useSearchParams } from "react-router";
+import type { ActionFunctionArgs, HeadersFunction, LoaderFunctionArgs, ShouldRevalidateFunction } from "react-router";
+import { useFetcher, useLoaderData, useNavigation, useRevalidator, useSearchParams } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { authenticate } from "../shopify.server";
 import {
@@ -16,6 +16,7 @@ import { diffEntries, type Entry, type EntryDiff, type StoreDiff } from "../lib/
 import { buildItem, renderPlan, type ChangeItem, type ChangeSet } from "../lib/changeset";
 import { APPLY_SUPPORTED, loadSection, sectionMeta } from "../lib/apply.server";
 import { openPullRequest, readFile, readTree } from "../lib/github.server";
+import { poll } from "../lib/jobs.server";
 import { parseSnapshot, sameRecord, serializeSnapshot, snapshotPath, toRecord, withoutDetails, type Snapshot, type SnapshotRecord } from "../lib/snapshot";
 
 // "Pull request" view: what would change in the "to" store (main) if the "from"
@@ -37,9 +38,15 @@ async function section(
   matchedOn: string,
   run: () => Promise<StoreDiff>,
 ): Promise<TypeResult> {
+  const started = Date.now();
+  // One line per section in the dev terminal, to see where a slow compare spends its time.
+  const took = (what: string) => console.log(`[compare] ${id}: ${((Date.now() - started) / 1000).toFixed(1)}s, ${what}`);
   try {
-    return { id, type, matchedOn, diff: await run(), notCompared: null };
+    const diff = await run();
+    took(`${diff.added.length} added, ${diff.modified.length} changed, ${diff.removed.length} removed, ${diff.unchanged} unchanged`);
+    return { id, type, matchedOn, diff, notCompared: null };
   } catch (e) {
+    took("not compared");
     return { id, type, matchedOn, diff: EMPTY_DIFF, notCompared: e instanceof Error ? e.message : String(e) };
   }
 }
@@ -89,6 +96,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     types: [] as string[],
     results: [] as TypeResult[],
     applicable: [] as string[],
+    /** The compare is still running in the background; the page asks again. */
+    pending: false,
   };
 
   try {
@@ -99,51 +108,55 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     }
     if (from === to) return { ...base, stores, error: "Pick two different stores." };
 
-    const { ownerTypes, notes: skippedNotes } = await readableOwnerTypes([from, to]);
+    const job = await poll(`compare\n${from}\n${to}\n${scope}`, async () => {
+      const { ownerTypes, notes: skippedNotes } = await readableOwnerTypes([from, to]);
 
-    const [fromDefs, toDefs] = await Promise.all([fetchDefinitions(from, ownerTypes), fetchDefinitions(to, ownerTypes)]);
-    const fromTypes = fieldKeys(fromDefs);
-    const toTypes = fieldKeys(toDefs);
-    const types = [...new Set([...fromTypes.keys(), ...toTypes.keys()])].sort();
-    const all = scope === "all";
-    const metaobjectTypes =
-      all || scope === "metaobjects" ? types : types.filter((t) => scope === `metaobject:${t}`);
+      const [fromDefs, toDefs] = await Promise.all([fetchDefinitions(from, ownerTypes), fetchDefinitions(to, ownerTypes)]);
+      const fromTypes = fieldKeys(fromDefs);
+      const toTypes = fieldKeys(toDefs);
+      const types = [...new Set([...fromTypes.keys(), ...toTypes.keys()])].sort();
+      const all = scope === "all";
+      const metaobjectTypes =
+        all || scope === "metaobjects" ? types : types.filter((t) => scope === `metaobject:${t}`);
 
-    const results = await Promise.all([
-      // Schema first, like migrations at the top of a PR.
-      ...(all || scope === "definitions"
-        ? [
-            section("definitions", "Definitions", sectionMeta("definitions").matchedOn, async () => {
-              const diff = diffEntries(
-                definitionEntries(toDefs.metaobjects, toDefs.metafields),
-                definitionEntries(fromDefs.metaobjects, fromDefs.metafields),
-              );
-              return { ...diff, warnings: [...skippedNotes, ...diff.warnings] };
-            }),
-          ]
-        : []),
-      ...metaobjectTypes.map((t) => {
-        const keyField = keyFieldFor(fromTypes, toTypes, t);
-        return section(`metaobject:${t}`, `Metaobjects · ${t}`, keyField ?? "handle", async () => {
-          // A type missing from one store means all its entries are added/removed there.
-          const [head, baseEntries] = await Promise.all([
-            fromTypes.has(t) ? fetchEntries(from, t, keyField) : [],
-            toTypes.has(t) ? fetchEntries(to, t, keyField) : [],
-          ]);
-          return diffEntries(baseEntries, head);
-        });
-      }),
-      ...RESOURCES.filter((r) => all || scope === r.id).map((r) =>
-        section(r.id, r.label, r.matchedOn, async () => {
-          const missing = await storesMissing(r.scope, [from, to]);
-          if (missing.length) throw new Error(`${missing.join(" and ")} hasn't granted ${r.scope} yet`);
-          const [head, baseEntries] = await Promise.all([fetchResource(from, r), fetchResource(to, r)]);
-          return diffEntries(baseEntries, head);
+      const results = await Promise.all([
+        // Schema first, like migrations at the top of a PR.
+        ...(all || scope === "definitions"
+          ? [
+              section("definitions", "Definitions", sectionMeta("definitions").matchedOn, async () => {
+                const diff = diffEntries(
+                  definitionEntries(toDefs.metaobjects, toDefs.metafields),
+                  definitionEntries(fromDefs.metaobjects, fromDefs.metafields),
+                );
+                return { ...diff, warnings: [...skippedNotes, ...diff.warnings] };
+              }),
+            ]
+          : []),
+        ...metaobjectTypes.map((t) => {
+          const keyField = keyFieldFor(fromTypes, toTypes, t);
+          return section(`metaobject:${t}`, `Metaobjects · ${t}`, keyField ?? "handle", async () => {
+            // A type missing from one store means all its entries are added/removed there.
+            const [head, baseEntries] = await Promise.all([
+              fromTypes.has(t) ? fetchEntries(from, t, keyField) : [],
+              toTypes.has(t) ? fetchEntries(to, t, keyField) : [],
+            ]);
+            return diffEntries(baseEntries, head);
+          });
         }),
-      ),
-    ]);
-    const applicable = results.filter((r) => APPLY_SUPPORTED(r.id)).map((r) => r.id);
-    return { ...base, stores, types, results, applicable, error: null };
+        ...RESOURCES.filter((r) => all || scope === r.id).map((r) =>
+          section(r.id, r.label, r.matchedOn, async () => {
+            const missing = await storesMissing(r.scope, [from, to]);
+            if (missing.length) throw new Error(`${missing.join(" and ")} hasn't granted ${r.scope} yet`);
+            const [head, baseEntries] = await Promise.all([fetchResource(from, r), fetchResource(to, r)]);
+            return diffEntries(baseEntries, head);
+          }),
+        ),
+      ]);
+      const applicable = results.filter((r) => APPLY_SUPPORTED(r.id)).map((r) => r.id);
+      return { types, results, applicable };
+    });
+    if (!job.done) return { ...base, stores, pending: true, error: null };
+    return { ...base, stores, ...job.value, error: null };
   } catch (e) {
     return { ...base, error: e instanceof Error ? e.message : String(e) };
   }
@@ -162,6 +175,15 @@ const prId = (label: string) =>
 export const action = async ({ request }: ActionFunctionArgs) => {
   await authenticate.admin(request);
   const form = await request.formData();
+  const job = await poll(`action\n${JSON.stringify([...form.entries()])}`, () => runAction(form));
+  return job.done ? { ...job.value, pending: false } : { url: null, error: null, message: null, pending: true };
+};
+
+// The action only opens PRs, so it never changes what the loader shows: don't re-run the compare after it.
+export const shouldRevalidate: ShouldRevalidateFunction = ({ formMethod, defaultShouldRevalidate }) =>
+  formMethod === "POST" ? false : defaultShouldRevalidate;
+
+async function runAction(form: FormData) {
   const from = String(form.get("from") ?? "");
   const to = String(form.get("to") ?? "");
   try {
@@ -276,7 +298,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   } catch (e) {
     return { url: null, error: e instanceof Error ? e.message : String(e), message: null };
   }
-};
+}
 
 const LINE_STYLE = {
   "-": { background: "#ffebe9", color: "#82071e" },
@@ -371,6 +393,25 @@ export default function Compare() {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigation = useNavigation();
   const fetcher = useFetcher<typeof action>();
+  const revalidator = useRevalidator();
+  useEffect(() => {
+    if (!data.pending || revalidator.state !== "idle") return;
+    const t = setTimeout(() => revalidator.revalidate(), 1000);
+    return () => clearTimeout(t);
+  }, [data, revalidator]);
+  // The form last sent, to send again while its job is still running.
+  const lastForm = useRef<Record<string, string> | null>(null);
+  const submit = (form: Record<string, string>) => {
+    lastForm.current = form;
+    fetcher.submit(form, { method: "POST" });
+  };
+  useEffect(() => {
+    if (!fetcher.data?.pending || fetcher.state !== "idle" || !lastForm.current) return;
+    const form = lastForm.current;
+    const t = setTimeout(() => fetcher.submit(form, { method: "POST" }), 1000);
+    return () => clearTimeout(t);
+  }, [fetcher]);
+  const busy = fetcher.state !== "idle" || !!fetcher.data?.pending;
 
   // Ticked records, as "<section id>\n<record key>"; cleared on every new compare.
   const [picked, setPicked] = useState<Set<string>>(new Set());
@@ -389,16 +430,13 @@ export default function Compare() {
         }),
     };
   };
-  const takeSnapshot = () => fetcher.submit({ intent: "snapshot", from: data.from, to: data.to }, { method: "POST" });
+  const takeSnapshot = () => submit({ intent: "snapshot", from: data.from, to: data.to });
   const raisePr = () =>
-    fetcher.submit(
-      {
-        from: data.from,
-        to: data.to,
-        items: JSON.stringify([...picked].map((p) => ({ section: p.split("\n")[0], key: p.split("\n")[1] }))),
-      },
-      { method: "POST" },
-    );
+    submit({
+      from: data.from,
+      to: data.to,
+      items: JSON.stringify([...picked].map((p) => ({ section: p.split("\n")[0], key: p.split("\n")[1] }))),
+    });
   const fromRef = useRef<Picker>(null);
   const toRef = useRef<Picker>(null);
   const scopeRef = useRef<Picker>(null);
@@ -458,10 +496,11 @@ export default function Compare() {
           <s-button
             variant="primary"
             onClick={compare}
-            {...(navigation.state === "loading" ? { loading: true } : {})}
+            {...(navigation.state === "loading" || data.pending ? { loading: true } : {})}
           >
             Compare
           </s-button>
+          {data.pending && <s-paragraph>Comparing… big stores can take a few minutes. This page keeps checking.</s-paragraph>}
           {data.error !== null && <s-banner tone="critical">{data.error}</s-banner>}
           {data.results.length > 0 && (
             <s-paragraph>{summary}</s-paragraph>
@@ -471,11 +510,11 @@ export default function Compare() {
               <s-button
                 onClick={raisePr}
                 {...(picked.size ? {} : { disabled: true })}
-                {...(fetcher.state !== "idle" ? { loading: true } : {})}
+                {...(busy ? { loading: true } : {})}
               >
                 {`Raise PR with ${picked.size} record(s)`}
               </s-button>
-              <s-button onClick={takeSnapshot} {...(fetcher.state !== "idle" ? { loading: true } : {})}>
+              <s-button onClick={takeSnapshot} {...(busy ? { loading: true } : {})}>
                 {`Snapshot ${data.to.replace(/\.myshopify\.com$/, "")}`}
               </s-button>
               <s-text color="subdued">
@@ -484,6 +523,7 @@ export default function Compare() {
               </s-text>
             </s-stack>
           )}
+          {fetcher.data?.pending && <s-paragraph>Working… re-reading the stores can take a few minutes.</s-paragraph>}
           {fetcher.data?.error && <s-banner tone="critical">{fetcher.data.error}</s-banner>}
           {fetcher.data?.message && <s-banner tone="info">{fetcher.data.message}</s-banner>}
           {fetcher.data?.url && (
