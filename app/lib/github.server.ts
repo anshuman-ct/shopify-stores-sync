@@ -20,7 +20,7 @@ function call(path: string, init: RequestInit = {}, accept = "application/vnd.gi
 async function github<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await call(path, init);
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(`GitHub ${init.method ?? "GET"} ${path} failed: ${res.status} ${body.message ?? ""}`);
+  if (!res.ok) throw new Error(`GitHub ${init.method ?? "GET"} ${path} failed: ${res.status} ${body.message ?? ""}${body.errors ? ` ${JSON.stringify(body.errors)}` : ""}`);
   return body as T;
 }
 

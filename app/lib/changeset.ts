@@ -59,14 +59,30 @@ export function sameFields(a: Entry, b: Entry): boolean {
 
 const fence = (lines: string[]) => ["```diff", ...lines, "```"].join("\n");
 
-/** PR description: the same red/green diff the compare page shows, for the ticked records. */
-export function renderPlan(cs: ChangeSet): string {
+/** GitHub refuses a PR description longer than 65,536 characters. */
+const BODY_LIMIT = 65_000;
+
+/**
+ * PR description: the same red/green diff the compare page shows, for the ticked records. Past GitHub's
+ * length limit it lists the records without their fields; the PR's Files changed tab still shows every field.
+ */
+export function renderPlan(cs: ChangeSet, limit = BODY_LIMIT): string {
+  const full = render(cs, true);
+  if (full.length <= limit) return full;
+  const short = render(cs, false);
+  if (short.length <= limit) return short;
+  const cut = "\n\n… list cut short: the Files changed tab has every record.";
+  return short.slice(0, short.lastIndexOf("\n", limit - cut.length)) + cut;
+}
+
+function render(cs: ChangeSet, withFields: boolean): string {
   const out = [
     `## Promote \`${cs.from}\` → \`${cs.to}\``,
     "",
     `${cs.items.length} record(s) · change set \`${cs.id}\` · raised ${cs.createdAt}`,
     "",
     `Merging this PR writes these records to **${cs.to}**. A record that changed in ${cs.to} after this PR was raised is skipped, not overwritten. Nothing is ever deleted.`,
+    ...(withFields ? [] : ["", "Too many changes to show each field here: see the Files changed tab."]),
   ];
   for (const label of [...new Set(cs.items.map((i) => i.label))]) {
     out.push("", `### ${label}`);
@@ -75,7 +91,9 @@ export function renderPlan(cs: ChangeSet): string {
         ...(before !== null ? [`- ${field}: ${before}`] : []),
         ...(after !== null ? [`+ ${field}: ${after}`] : []),
       ]);
-      out.push("", `**${item.status === "added" ? "A" : "M"} ${item.key}** (matched on ${item.matchedOn})`, fence(lines));
+      const title = `**${item.status === "added" ? "A" : "M"} ${item.key}** (matched on ${item.matchedOn})`;
+      if (withFields) out.push("", title, fence(lines));
+      else out.push(`- ${title}, ${item.changes.length} field(s)`);
     }
   }
   if (cs.skipped.length) {

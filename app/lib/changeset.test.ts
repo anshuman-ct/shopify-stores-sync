@@ -47,3 +47,19 @@ test("PR description shows the red/green lines per record", () => {
   assert.match(md, /- source: admin\n\+ source: manual/);
   assert.match(md, /products · p: applying products is not supported yet/);
 });
+
+test("a PR description past GitHub's limit lists the records without fields, then cuts the list", () => {
+  const item = buildItem("metaobject:kb", "Metaobjects · kb", "external_id", entry({ source: "admin" }), entry({ source: "manual" }));
+  const items = Array.from({ length: 50 }, (_, i) => ({ ...(item as Exclude<typeof item, string>), key: `rec${i}` }));
+  const cs: ChangeSet = { version: 1, id: "x", createdAt: "2026-12-08T10:00:00Z", from: "dev.myshopify.com", to: "stage.myshopify.com", items, skipped: [] };
+  const full = renderPlan(cs);
+  assert.match(full, /- source: admin/);
+  const short = renderPlan(cs, full.length - 1);
+  assert.doesNotMatch(short, /- source: admin/);
+  assert.match(short, /- \*\*M rec49\*\* \(matched on external_id\), 1 field\(s\)/);
+  assert.match(short, /see the Files changed tab/);
+  const cut = renderPlan(cs, 1000);
+  assert.ok(cut.length <= 1000);
+  assert.match(cut, /- \*\*M rec0\*\*/);
+  assert.match(cut, /list cut short/);
+});
