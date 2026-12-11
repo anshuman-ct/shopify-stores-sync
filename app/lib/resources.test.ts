@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { flatten } from "./flatten.ts";
-import { RESOURCES, completeLists, nextPageQuery, withItemOrder, type NestedList } from "./resources.server.ts";
+import { RESOURCES, byIdQuery, completeLists, nextPageQuery, withItemOrder, type NestedList } from "./resources.server.ts";
 
 test("menu item order uses the same keys flatten gives the items, duplicates included", () => {
   const menu = {
@@ -78,4 +78,17 @@ test("a next-page query declares the @include gates its selection uses, and gets
   }, { users: false, returns: true });
   assert.deepEqual(sent, [{ users: false, id: "o1", after: "c" }]);
   assert.deepEqual(record.lineItems.nodes.map((n) => n.id), ["l1", "l2"]);
+});
+
+test("a one-record-per-page query becomes a read by ID, keeping its gates and selection", () => {
+  const paged = `query P($after: String, $users: Boolean!) {
+    products(first: 1, after: $after) {
+      nodes { id handle staff @include(if: $users) { id } }
+      pageInfo { hasNextPage endCursor }
+    }
+  }`;
+  const q = byIdQuery(paged, "products", "Product");
+  assert.equal(q.replace(/\s+/g, " "), "query P($ids: [ID!]!, $users: Boolean!) { nodes(ids: $ids) { ... on Product { id handle staff @include(if: $users) { id } } } }");
+  for (const r of RESOURCES.filter((x) => x.type)) assert.doesNotThrow(() => byIdQuery(r.query!, r.root!, r.type!));
+  assert.throws(() => byIdQuery(paged.replace("first: 1", "first: 50"), "products", "Product"));
 });
