@@ -173,7 +173,7 @@ export async function applySection(shop: string, items: ChangeItem[], dryRun: bo
       written.push({ at: results.length, wrote: result });
       results.push({ item, outcome: "failed", detail: "written; not read back yet" });
     } else results.push(result);
-    console.log(`[apply] ${item.label} · ${item.key}: ${typeof result === "string" ? `wrote ${result}` : result.outcome}`);
+    console.log(`[apply] ${item.label} · ${item.key}: ${typeof result === "string" ? `wrote ${result}` : `${result.outcome}: ${result.detail}`}`);
   }
   if (!written.length) return results;
 
@@ -190,6 +190,7 @@ export async function applySection(shop: string, items: ChangeItem[], dryRun: bo
     results[at] = e && same(e, item.after, item)
       ? { item, outcome: "applied", detail: `wrote ${wrote}` }
       : { item, outcome: "failed", detail: `written, but ${shop} still differs from the PR; check it in admin` };
+    if (results[at].outcome === "failed") console.log(`[apply] ${item.label} · ${item.key}: failed: ${results[at].detail}`);
   }
   return results;
 }
@@ -507,10 +508,13 @@ async function sourceInputs(shop: string, f: Fields) {
         const q = `${p}${name}.`;
         if (!Object.keys(f).some((k) => k.startsWith(q) && f[k] !== null)) return undefined;
         const selections = itemKeys(f, `${q}selections`);
+        const conditions = itemKeys(f, `${q}conditions`);
+        // Shopify reads back an empty side (a match type alone) but refuses one in a write.
+        if (!selections.length && !conditions.length) return undefined;
         return {
           matchType: f[`${q}matchType`] ?? undefined,
           // In their recorded order, so they read back at the same positions.
-          conditions: await Promise.all(itemKeys(f, `${q}conditions`).sort(byIndex).map((c) => conditionInput(shop, f, `${q}conditions[${c}].`))),
+          conditions: await Promise.all(conditions.sort(byIndex).map((c) => conditionInput(shop, f, `${q}conditions[${c}].`))),
           selections: await Promise.all(
             selections.map(async (h) => {
               const productId = await resolveLabel(shop, `Product:${f[`${q}selections[${h}].handle`]}`);
@@ -847,13 +851,17 @@ async function discountInput(shop: string, item: ChangeItem, had: Fields | undef
     ...(context ? { context: { all: "ALL" } } : {}),
   };
   const isCode = type.startsWith("DiscountCode");
+  // Shopify refuses the subscription settings on a store that doesn't sell subscriptions, and on any BXGY discount:
+  // send them only when the discount applies to subscriptions (otherwise they're Shopify's defaults anyway).
+  const subscriptions = !type.endsWith("Bxgy") && (f["customerGets.appliesOnSubscription"] === "true" || f.appliesOnSubscription === "true");
   if (isCode) Object.assign(input, { code: f[`codes[${codes[0]}].code`], usageLimit: num(f.usageLimit), appliesOncePerCustomer: bool(f.appliesOncePerCustomer) });
   if (f["customerGets.value.__typename"]) {
     input.customerGets = {
       value: discountValue(f, "customerGets.value"),
       items: await discountItems(shop, f, had, "customerGets.items"),
-      appliesOnOneTimePurchase: bool(f["customerGets.appliesOnOneTimePurchase"]),
-      appliesOnSubscription: bool(f["customerGets.appliesOnSubscription"]),
+      ...(subscriptions
+        ? { appliesOnOneTimePurchase: bool(f["customerGets.appliesOnOneTimePurchase"]), appliesOnSubscription: bool(f["customerGets.appliesOnSubscription"]) }
+        : {}),
     };
   }
   if (type.endsWith("Bxgy")) {
@@ -870,7 +878,7 @@ async function discountInput(shop: string, item: ChangeItem, had: Fields | undef
     // shortcut: clearing a minimum needs a null-valued input whose shape isn't settled; remove it in admin.
     if (!min && had && minimumRequirement(had)) throw new Error("removing a discount's minimum requirement can't be applied yet");
     if (min) input.minimumRequirement = min;
-    input.recurringCycleLimit = num(f.recurringCycleLimit ?? f.recurringCycleLimitAuto);
+    if (subscriptions) input.recurringCycleLimit = num(f.recurringCycleLimit ?? f.recurringCycleLimitAuto);
   }
   if (type.endsWith("FreeShipping")) {
     const dest = f["destinationSelection.__typename"];
@@ -882,8 +890,7 @@ async function discountInput(shop: string, item: ChangeItem, had: Fields | undef
           ? { all: true }
           : { countries: { add: want.filter((c) => !have.includes(c)), remove: have.filter((c) => !want.includes(c)) } },
       maximumShippingPrice: f["maximumShippingPrice.amount"],
-      appliesOnOneTimePurchase: bool(f.appliesOnOneTimePurchase),
-      appliesOnSubscription: bool(f.appliesOnSubscription),
+      ...(subscriptions ? { appliesOnOneTimePurchase: bool(f.appliesOnOneTimePurchase), appliesOnSubscription: bool(f.appliesOnSubscription) } : {}),
     });
   }
   return input;

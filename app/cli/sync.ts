@@ -70,5 +70,5 @@ const report = reports.join("\n\n") || "No snapshot records changed.";
 
 console.log(report);
 if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${report}\n`);
-// A conflict or failure fails the run so it gets noticed.
-process.exit(ok ? 0 : 1);
+// A conflict or failure fails the run so it gets noticed. exitCode, not exit(): exit() can cut off a long report.
+process.exitCode = ok ? 0 : 1;
