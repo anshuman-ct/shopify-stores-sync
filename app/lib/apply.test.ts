@@ -1,7 +1,7 @@
 // Run: node --test app/lib/*.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CUSTOMER_WRITTEN, ORDER_WRITTEN, PRODUCT_DERIVED, conditionInput, discountValue, itemKeys, mailingAddress, minimumRequirement } from "./apply.server.ts";
+import { CUSTOMER_WRITTEN, ORDER_WRITTEN, PRODUCT_WRITTEN, conditionInput, discountValue, itemKeys, mailingAddress, minimumRequirement } from "./apply.server.ts";
 import { flatten } from "./flatten.ts";
 import { RESOURCES } from "./resources.server.ts";
 
@@ -82,12 +82,13 @@ test("discount values and minimums become their input shapes", () => {
   assert.equal(minimumRequirement({}), undefined);
 });
 
-test("product fields Shopify computes are left out of apply's checks; what apply writes isn't", () => {
-  for (const k of ["totalInventory", "priceRangeV2.minVariantPrice.amount", "media[0].alt", "options[Color].values", "options[Color].optionValues[Red].swatch.color", "variants[Red].title"]) {
-    assert.ok(PRODUCT_DERIVED.test(k), k);
+test("apply checks the product fields it writes, not the ones Shopify works out", () => {
+  for (const k of ["title", "descriptionHtml", "category.fullName", "options[Color].optionValues[Red].name", "variants[Red].price", "variants[Red].inventoryItem.unitCost.amount", "variants[Red].selectedOptions[Color].value"]) {
+    assert.ok(PRODUCT_WRITTEN.test(k), k);
   }
-  for (const k of ["title", "description_html", "mediaContentType", "options[Color].optionValues[Red].name", "variants[Red].price", "variants[Red].inventoryItem.unitCost.amount"]) {
-    assert.ok(!PRODUCT_DERIVED.test(k), k);
+  for (const k of ["totalInventory", "priceRangeV2.minVariantPrice.amount", "media[0].alt", "options[Color].values", "options[Color].optionValues[Red].swatch.color",
+    "variants[Red].title", "variants[Red].inventoryQuantity", "variants[Red].inventoryItem.inventoryLevels[0].quantities[available].quantity", "marketPublications[0].isPublished"]) {
+    assert.ok(!PRODUCT_WRITTEN.test(k), k);
   }
 });
 
