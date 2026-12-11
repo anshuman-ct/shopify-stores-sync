@@ -128,7 +128,8 @@ const EVENT = `__typename id createdAt action message appTitle attributeToApp at
 
 // Media come in four kinds. Their source fields have different types, so each kind's sources get their own name.
 const IMAGE = "id url altText width height thumbhash";
-const FILE_ERRORS = "fileErrors { code details message }";
+// Needs read_files (or read_themes/read_images), unlike the rest of media.
+const FILE_ERRORS = "fileErrors @include(if: $files) { code details message }";
 const VIDEO_SOURCE = "url format mimeType width height fileSize";
 const MODEL_SOURCE = "url format mimeType filesize";
 const MEDIA_FIELDS = `__typename id createdAt alt mediaContentType status
@@ -279,7 +280,7 @@ const PRODUCT_LISTS: ListPath[] = [
 // product, and the taxonomy's own attribute definitions. IDs and timestamps go to each record's details, not its fields.
 // Stock levels need read_inventory, shipping profiles read_shipping, staff read_users: each is read once every store can.
 const PRODUCTS = `#graphql
-  query CompareProducts($after: String, $publications: Boolean!, $sellingPlans: Boolean!, $users: Boolean!, $locations: Boolean!, $inventory: Boolean!, $shipping: Boolean!) {
+  query CompareProducts($after: String, $publications: Boolean!, $sellingPlans: Boolean!, $users: Boolean!, $locations: Boolean!, $inventory: Boolean!, $shipping: Boolean!, $files: Boolean!) {
     products(first: 1, after: $after) {
       nodes {
         id legacyResourceId createdAt updatedAt publishedAt
@@ -1076,6 +1077,7 @@ const PRODUCT_GATES = {
   locations: ORDER_GATES.locations,
   inventory: "{ inventoryItems(first: 1) { nodes { inventoryLevels(first: 1) { nodes { id } } } } }",
   shipping: "{ deliveryProfiles(first: 1) { nodes { id } } }",
+  files: "{ files(first: 1) { nodes { fileStatus } } }",
 };
 const CUSTOMER_GATES = {
   users: ORDER_GATES.users,
