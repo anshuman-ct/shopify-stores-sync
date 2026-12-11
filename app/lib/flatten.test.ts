@@ -1,7 +1,7 @@
 // Run: node --test app/lib/*.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { flatten, gidsIn, storeNeutral } from "./flatten.ts";
+import { flatten, gidsIn, storeNeutral, unsigned } from "./flatten.ts";
 
 test("nested objects, connections and keyed lists flatten to paths", () => {
   const product = {
@@ -56,4 +56,12 @@ test("store-specific IDs, CDN URLs and domains are neutralised", () => {
     "items[Home].url": "https://{store}/collections/all",
     "items[Orders].url": "https://shopify.com/{store}/account/orders",
   });
+});
+
+test("signed storage links read the same every time: a file label in fields, the bare address in details", () => {
+  const signed = (sig: string) => `https://shopify-shop-assets.storage.googleapis.com/s/files/1/d/7dd1/files/gift_card.jpg?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Signature=${sig}`;
+  assert.deepEqual(storeNeutral({ url: signed("a1") }, new Map(), "x.myshopify.com"), { url: "file:gift_card.jpg" });
+  assert.deepEqual(unsigned({ url: signed("a1") }), unsigned({ url: signed("b2") }));
+  assert.equal(unsigned({ url: signed("a1") }).url, "https://shopify-shop-assets.storage.googleapis.com/s/files/1/d/7dd1/files/gift_card.jpg");
+  assert.equal(storeNeutral({ img: "https://cdn.shopify.com/s/files/1/x/a.png?v=1" }, new Map(), "x.myshopify.com").img, "file:a.png");
 });

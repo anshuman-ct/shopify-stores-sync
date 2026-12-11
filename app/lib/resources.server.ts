@@ -2,7 +2,7 @@
 // pairs records across stores; flatten + storeNeutral + diffEntries do the rest.
 // Orders are only ever created by apply, never changed: the same order name in two stores is two different orders.
 import type { Entry } from "./metaobject-diff.ts";
-import { flatten, gidsIn, storeNeutral } from "./flatten.ts";
+import { flatten, gidsIn, storeNeutral, unsigned } from "./flatten.ts";
 import { detailsOf } from "./snapshot.ts";
 import { gql, hasScope, listStores, paginate, parallelism, resolveReferences } from "./stores.server.ts";
 
@@ -288,7 +288,7 @@ const PRODUCTS = `#graphql
       nodes {
         id legacyResourceId createdAt updatedAt publishedAt
         handle title description descriptionHtml vendor productType status tags templateSuffix isGiftCard
-        giftCardTemplateSuffix requiresSellingPlan combinedListingRole onlineStoreUrl onlineStorePreviewUrl
+        giftCardTemplateSuffix requiresSellingPlan combinedListingRole onlineStoreUrl
         hasOnlyDefaultVariant hasOutOfStockVariants hasVariantsThatRequiresComponents totalInventory tracksInventory
         category { id name fullName isArchived level isLeaf isRoot parentId ancestorIds childrenIds }
         seo { title description }
@@ -999,7 +999,7 @@ const SUBSCRIPTION_CONTRACTS: NestedList = { name: "subscriptionContracts", firs
 const CONSENT = `state optInLevel collectedFrom updatedAt sourceLocation ${LOCATION_REF}`;
 // shortcut: per customer, the first 50 come per page; each extra page of a nested list is one more request.
 const CUSTOMERS = `#graphql
-  query CompareCustomers($after: String, $users: Boolean!, $paymentMethods: Boolean!, $storeCredit: Boolean!, $subscriptions: Boolean!, $merge: Boolean!, $customerEdit: Boolean!, $locations: Boolean!) {
+  query CompareCustomers($after: String, $users: Boolean!, $paymentMethods: Boolean!, $storeCredit: Boolean!, $subscriptions: Boolean!, $merge: Boolean!, $locations: Boolean!) {
     customers(first: 50, after: $after) {
       nodes {
         id legacyResourceId createdAt updatedAt displayName firstName lastName note tags state verifiedEmail taxExempt taxExemptions locale
@@ -1007,8 +1007,7 @@ const CUSTOMERS = `#graphql
         numberOfOrders amountSpent { amount currencyCode }
         defaultEmailAddress {
           emailAddress marketingState marketingOptInLevel marketingUpdatedAt openTrackingLevel validFormat
-          # These two need write_customers and the create_and_edit_customers permission.
-          marketingUnsubscribeUrl @include(if: $customerEdit) openTrackingUrl @include(if: $customerEdit)
+          # Not read: marketingUnsubscribeUrl and openTrackingUrl, links Shopify signs afresh on every read.
           sourceLocation ${LOCATION_REF}
         }
         defaultPhoneNumber {
@@ -1089,7 +1088,6 @@ const CUSTOMER_GATES = {
   storeCredit: "{ customers(first: 10) { nodes { storeCreditAccounts(first: 1) { nodes { id transactions(first: 1) { nodes { createdAt } } } } } } }",
   subscriptions: "{ customers(first: 10) { nodes { subscriptionContracts(first: 1) { nodes { id } } } } }",
   merge: "{ customers(first: 10) { nodes { mergeable { isMergeable } } } }",
-  customerEdit: "{ customers(first: 10) { nodes { defaultEmailAddress { marketingUnsubscribeUrl openTrackingUrl } } } }",
   locations: ORDER_GATES.locations,
 };
 
@@ -1269,6 +1267,6 @@ export async function fetchResource(shop: string, r: Resource): Promise<Entry[]>
   const labels = await resolveReferences(shop, raw.flatMap((e) => gidsIn(e.fields)));
   return raw.map((e) => {
     const fields = storeNeutral(e.fields, labels, shop);
-    return { key: e.key, handle: e.key ?? "", fields, details: detailsOf(e.all, fields) };
+    return { key: e.key, handle: e.key ?? "", fields, details: detailsOf(unsigned(e.all), fields) };
   });
 }

@@ -52,7 +52,15 @@ export function flatten(value: unknown, prefix = "", out: Record<string, string 
 }
 
 const GID = /gid:\/\/shopify\/[A-Za-z]+\/\d+/g;
-const CDN_URL = /https:\/\/cdn\.shopify\.com\/[^\s"'<>)]+/g;
+// Originals in Shopify's storage bucket: their links are re-signed on every read.
+const SIGNED_URL = /https:\/\/shopify-shop-assets\.storage\.googleapis\.com\/[^\s"'<>)]+/g;
+// Files on Shopify's CDN, and those originals.
+const CDN_URL = new RegExp(`https://cdn\\.shopify\\.com/[^\\s"'<>)]+|${SIGNED_URL.source}`, "g");
+
+/** `flat` with signed storage links cut to the file's address, so reading the same file twice gives the same value. */
+export const unsigned = (flat: Record<string, string | null>) =>
+  Object.fromEntries(Object.entries(flat).map(([k, v]) => [k, v?.replace(SIGNED_URL, (url) => url.split("?")[0]) ?? null]));
+
 // Customer account links embed the store's numeric shop ID: https://shopify.com/81301307530/account/orders
 const ACCOUNT_URL = /https:\/\/shopify\.com\/\d+\//g;
 
