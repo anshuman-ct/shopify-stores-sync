@@ -1,6 +1,6 @@
 // One small adapter per kind of store data. Each says how to fetch it and what
 // pairs records across stores; flatten + storeNeutral + diffEntries do the rest.
-// Orders and customers are snapshotted but never applied: they aren't promotable between stores.
+// Orders are only ever created by apply, never changed: the same order name in two stores is two different orders.
 import type { Entry } from "./metaobject-diff.ts";
 import { flatten, gidsIn, storeNeutral } from "./flatten.ts";
 import { detailsOf } from "./snapshot.ts";
@@ -25,15 +25,178 @@ export type Resource = {
   variables?: () => Promise<Record<string, unknown>>;
   /** What to diff, when the record is wrapped (discount nodes). */
   unwrap?: (node: Node) => unknown;
+  /** Nested lists the query reads one page of; fetchResource reads the rest (see completeLists). Parents before children. */
+  lists?: ListPath[];
 };
 
-const METAFIELDS = `metafields(first: 30) { nodes { id legacyResourceId namespace key type value createdAt updatedAt } }`;
+// ---- Nested lists, read in full ----
+// A query holds the first page of each nested list (page() below). When a record's list has more, completeLists
+// reads the rest through node(id:) on the list's owner, the nearest object above it with an ID, for that record only.
+
+export type NestedList = {
+  name: string;
+  /** Arguments other than first/after, e.g. "onlyPublished: false". */
+  args?: string;
+  /** Page size: the first page sits in the main query, so this keeps that query under Shopify's 1000-point cost limit. */
+  first: number;
+  selection: string;
+};
+/** Where a list sits in a record and the type of its owner. `[]` marks a list of owners: "variants[].metafields". */
+export type ListPath = { path: string; owner: string; list: NestedList };
+
+/** The list as a connection selection, first page or (with after) a later one. A directive goes before the selection. */
+export const page = (l: NestedList, { after = false, directive = "" } = {}) =>
+  `${l.name}(first: ${l.first}${after ? ", after: $after" : ""}${l.args ? `, ${l.args}` : ""}) ${directive} { nodes { ${l.selection} } pageInfo { hasNextPage endCursor } }`;
+
+/** Lists that hang straight off the record. */
+const on = (owner: string, ...lists: NestedList[]): ListPath[] => lists.map((list) => ({ path: list.name, owner, list }));
+
+/** Variables a selection uses besides $id and $after: the @include gates, all Boolean. */
+const gatesIn = (text: string) => [...new Set([...text.matchAll(/\$(\w+)/g)].map((m) => m[1]))].filter((v) => v !== "id" && v !== "after");
+
+/** The next page of `list`, reached from its owner through `hops`: each hop's field, and its object's __typename when it has one (unions). */
+export function nextPageQuery(owner: string, hops: { field: string; typename?: string }[], list: NestedList): string {
+  let inner = page(list, { after: true });
+  for (const h of [...hops].reverse()) inner = `${h.field} { ${h.typename ? `... on ${h.typename} { ${inner} }` : inner} }`;
+  const gates = gatesIn(inner).map((v) => `, $${v}: Boolean!`).join("");
+  return `query NextPage($id: ID!, $after: String${gates}) { node(id: $id) { ... on ${owner} { ${inner} } } }`;
+}
+
+/** Objects at the end of `segments`; a segment ending in [] steps into each item of a list or connection. */
+function objectsAt(root: Node, segments: string[]): Node[] {
+  let level = [root];
+  for (const s of segments) {
+    const field = s.replace(/\[\]$/, "");
+    level = level.flatMap((o) => {
+      const v = o?.[field];
+      if (!s.endsWith("[]")) return v ? [v] : [];
+      return Array.isArray(v) ? v : (v?.nodes ?? []);
+    });
+  }
+  return level;
+}
+
+/** Reads the remaining pages of every list in `lists` into `record`, in place. `run` sends one query; `variables` are the main query's gates. */
+export async function completeLists(
+  record: Node,
+  lists: ListPath[],
+  run: (query: string, variables: Record<string, unknown>) => Promise<Node>,
+  variables: Record<string, unknown> = {},
+) {
+  for (const { path, owner, list } of lists) {
+    const segments = path.split(".");
+    const cut = segments.map((s) => s.endsWith("[]")).lastIndexOf(true);
+    const rel = segments.slice(cut + 1);
+    for (const o of objectsAt(record, segments.slice(0, cut + 1))) {
+      const hops: { field: string; typename?: string }[] = [];
+      let at: Node | undefined = o;
+      for (const field of rel.slice(0, -1)) {
+        at = at?.[field];
+        hops.push({ field, typename: at?.__typename });
+      }
+      const conn = at?.[rel[rel.length - 1]];
+      while (conn?.pageInfo?.hasNextPage) {
+        const query = nextPageQuery(owner, hops, list);
+        const gates = Object.fromEntries(gatesIn(query).map((v) => [v, variables[v]]));
+        const data = await run(query, { ...gates, id: o.id, after: conn.pageInfo.endCursor });
+        const next = rel.reduce((x: Node | undefined, f) => x?.[f], data.node);
+        if (!next) throw new Error(`${owner} ${o.id}: the next page of ${path} came back empty`);
+        conn.nodes.push(...next.nodes);
+        conn.pageInfo = next.pageInfo;
+      }
+    }
+  }
+}
+
+const METAFIELD_FIELDS = "id legacyResourceId namespace key type value createdAt updatedAt";
+const METAFIELD_LIST: NestedList = { name: "metafields", first: 30, selection: METAFIELD_FIELDS };
+const METAFIELDS = page(METAFIELD_LIST);
+
+const MEDIA: NestedList = { name: "media", first: 20, selection: "id createdAt alt mediaContentType status preview { image { id url } }" };
+const PRODUCT_COLLECTIONS: NestedList = { name: "collections", first: 50, selection: "id handle" };
+const BUNDLE_COMPONENTS: NestedList = {
+  name: "bundleComponents",
+  first: 30,
+  selection: `componentProduct { id handle }
+    quantity
+    quantityOption { name values { name quantity } }
+    optionSelections { componentOption { id name } parentOption { id name } values { value selectionStatus } }`,
+};
+const PRODUCT_COMPONENTS: NestedList = {
+  name: "productComponents",
+  first: 20,
+  selection: "product { id handle } componentVariantsCount { count } nonComponentVariantsCount { count }",
+};
+const PRODUCT_PARENTS: NestedList = { name: "productParents", first: 20, selection: "id handle" };
+const COMBINED_LISTING_CHILDREN: NestedList = { name: "combinedListingChildren", first: 50, selection: "createdAt product { id handle } parentVariant { id title }" };
+const EVENTS: NestedList = { name: "events", first: 20, selection: "id createdAt action message appTitle attributeToApp attributeToUser criticalAlert" };
+const RESOURCE_PUBLICATIONS: NestedList = {
+  name: "resourcePublicationsV2",
+  args: "onlyPublished: false",
+  first: 20,
+  selection: "isPublished publishDate publication { id catalog { id title } }",
+};
+const UNPUBLISHED_PUBLICATIONS: NestedList = { name: "unpublishedPublications", first: 20, selection: "id catalog { id title } " };
+const SELLING_PLANS: NestedList = {
+  name: "sellingPlans",
+  first: 10,
+  selection: `id createdAt name description options position category
+    inventoryPolicy { reserve }
+    billingPolicy {
+      __typename
+      ... on SellingPlanRecurringBillingPolicy { createdAt interval intervalCount minCycles maxCycles }
+      ... on SellingPlanFixedBillingPolicy { remainingBalanceChargeTrigger remainingBalanceChargeTimeAfterCheckout }
+    }
+    deliveryPolicy {
+      __typename
+      ... on SellingPlanRecurringDeliveryPolicy { createdAt interval intervalCount intent cutoff }
+      ... on SellingPlanFixedDeliveryPolicy { fulfillmentTrigger fixedIntent: intent cutoff }
+    }
+    pricingPolicies {
+      __typename
+      ... on SellingPlanFixedPricingPolicy {
+        createdAt adjustmentType
+        adjustmentValue { __typename ... on MoneyV2 { amount currencyCode } ... on SellingPlanPricingPolicyPercentageValue { percentage } }
+      }
+      ... on SellingPlanRecurringPricingPolicy {
+        createdAt adjustmentType afterCycle
+        adjustmentValue { __typename ... on MoneyV2 { amount currencyCode } ... on SellingPlanPricingPolicyPercentageValue { percentage } }
+      }
+    }`,
+};
+const SELLING_PLAN_GROUPS: NestedList = {
+  name: "sellingPlanGroups",
+  first: 10,
+  selection: `id createdAt name merchantCode description summary options position appId ${page(SELLING_PLANS)}`,
+};
+const VARIANT_MEDIA: NestedList = { name: "media", first: 1, selection: "id createdAt alt preview { image { id url } }" };
+const VARIANT_METAFIELDS: NestedList = { name: "metafields", first: 10, selection: METAFIELD_FIELDS };
+const VARIANTS: NestedList = {
+  name: "variants",
+  first: 100,
+  selection: `id legacyResourceId createdAt updatedAt title sku barcode price compareAtPrice taxable inventoryPolicy position requiresComponents
+    showUnitPrice unitPriceMeasurement { measuredType quantityUnit quantityValue referenceUnit referenceValue }
+    selectedOptions { name value }
+    ${page(VARIANT_MEDIA)}
+    inventoryItem {
+      id legacyResourceId createdAt updatedAt requiresShipping tracked measurement { id weight { value unit } }
+      countryCodeOfOrigin provinceCodeOfOrigin harmonizedSystemCode unitCost { amount currencyCode }
+    }
+    ${page(VARIANT_METAFIELDS)}`,
+};
+const PRODUCT_LISTS: ListPath[] = [
+  ...on("Product", MEDIA, PRODUCT_COLLECTIONS, BUNDLE_COMPONENTS, PRODUCT_COMPONENTS, PRODUCT_PARENTS, EVENTS, RESOURCE_PUBLICATIONS, UNPUBLISHED_PUBLICATIONS),
+  { path: "combinedListing.combinedListingChildren", owner: "Product", list: COMBINED_LISTING_CHILDREN },
+  ...on("Product", SELLING_PLAN_GROUPS),
+  { path: "sellingPlanGroups[].sellingPlans", owner: "SellingPlanGroup", list: SELLING_PLANS },
+  ...on("Product", VARIANTS),
+  { path: "variants[].media", owner: "ProductVariant", list: VARIANT_MEDIA },
+  { path: "variants[].metafields", owner: "ProductVariant", list: VARIANT_METAFIELDS },
+  ...on("Product", METAFIELD_LIST),
+];
 
 // shortcut: page sizes keep each query under Shopify's 1000-point cost limit (products: 918 at 4 per page, with publications and selling plans),
-// so big catalogs mean many requests; switch to bulkOperationRunQuery when that gets slow.
-// shortcut: per product, only the first 20 media, 100 variants, 30 metafields and 10 variant metafields; one image per variant.
-// shortcut: per product, only the first 50 collections and combined-listing children, 30 bundle components, 20 bundle parents,
-// publications and events, and 10 selling plan groups of 10 plans each.
+// so big catalogs mean many requests; nested lists past their first page cost one request per extra page.
 // Every Product field is read except deprecated ones and those that need an argument (translations, contextualPricing,
 // publishedInContext, publishedOnPublication, inCollection, variantsInCollection, metafield, restrictedForResource),
 // and the pagination cursor. IDs and timestamps go to each record's details, not its compared fields.
@@ -59,81 +222,76 @@ const PRODUCTS = `#graphql
           optionValues { id name linkedMetafieldValue swatch { color image { id image { id url } } } }
         }
         featuredMedia { id createdAt alt mediaContentType preview { image { id url } } }
-        media(first: 20) { nodes { id createdAt alt mediaContentType status preview { image { id url } } } }
-        collections(first: 50) { nodes { id handle } }
-        bundleComponents(first: 30) {
-          nodes {
-            componentProduct { id handle }
-            quantity
-            quantityOption { name values { name quantity } }
-            optionSelections { componentOption { id name } parentOption { id name } values { value selectionStatus } }
-          }
-        }
+        ${page(MEDIA)}
+        ${page(PRODUCT_COLLECTIONS)}
+        ${page(BUNDLE_COMPONENTS)}
         bundleConsolidatedOptions { name selections { value components { value } } }
-        productComponents(first: 20) { nodes { product { id handle } componentVariantsCount { count } nonComponentVariantsCount { count } } }
-        productParents(first: 20) { nodes { id handle } }
-        combinedListing { parentProduct { id handle } combinedListingChildren(first: 50) { nodes { createdAt product { id handle } parentVariant { id title } } } }
+        ${page(PRODUCT_COMPONENTS)}
+        ${page(PRODUCT_PARENTS)}
+        combinedListing { parentProduct { id handle } ${page(COMBINED_LISTING_CHILDREN)} }
         feedback { summary details { app { id title } state messages { field message } } }
-        events(first: 20) { nodes { id createdAt action message appTitle attributeToApp attributeToUser criticalAlert } }
+        ${page(EVENTS)}
         availablePublicationsCount @include(if: $publications) { count precision }
         resourcePublicationsCount @include(if: $publications) { count precision }
-        resourcePublicationsV2(first: 20, onlyPublished: false) @include(if: $publications) {
-          nodes { isPublished publishDate publication { id catalog { id title } } }
-        }
-        unpublishedPublications(first: 20) @include(if: $publications) { nodes { id catalog { id title } } }
+        ${page(RESOURCE_PUBLICATIONS, { directive: "@include(if: $publications)" })}
+        ${page(UNPUBLISHED_PUBLICATIONS, { directive: "@include(if: $publications)" })}
         sellingPlanGroupsCount @include(if: $sellingPlans) { count precision }
-        sellingPlanGroups(first: 10) @include(if: $sellingPlans) {
-          nodes {
-            id createdAt name merchantCode description summary options position appId
-            sellingPlans(first: 10) {
-              nodes {
-                id createdAt name description options position category
-                inventoryPolicy { reserve }
-                billingPolicy {
-                  __typename
-                  ... on SellingPlanRecurringBillingPolicy { createdAt interval intervalCount minCycles maxCycles }
-                  ... on SellingPlanFixedBillingPolicy { remainingBalanceChargeTrigger remainingBalanceChargeTimeAfterCheckout }
-                }
-                deliveryPolicy {
-                  __typename
-                  ... on SellingPlanRecurringDeliveryPolicy { createdAt interval intervalCount intent cutoff }
-                  ... on SellingPlanFixedDeliveryPolicy { fulfillmentTrigger fixedIntent: intent cutoff }
-                }
-                pricingPolicies {
-                  __typename
-                  ... on SellingPlanFixedPricingPolicy {
-                    createdAt adjustmentType
-                    adjustmentValue { __typename ... on MoneyV2 { amount currencyCode } ... on SellingPlanPricingPolicyPercentageValue { percentage } }
-                  }
-                  ... on SellingPlanRecurringPricingPolicy {
-                    createdAt adjustmentType afterCycle
-                    adjustmentValue { __typename ... on MoneyV2 { amount currencyCode } ... on SellingPlanPricingPolicyPercentageValue { percentage } }
-                  }
-                }
-              }
-            }
-          }
-        }
-        variants(first: 100) {
-          nodes {
-            id legacyResourceId createdAt updatedAt title sku barcode price compareAtPrice taxable inventoryPolicy position requiresComponents
-            showUnitPrice unitPriceMeasurement { measuredType quantityUnit quantityValue referenceUnit referenceValue }
-            selectedOptions { name value }
-            media(first: 1) { nodes { id createdAt alt preview { image { id url } } } }
-            inventoryItem {
-              id legacyResourceId createdAt updatedAt requiresShipping tracked measurement { id weight { value unit } }
-              countryCodeOfOrigin provinceCodeOfOrigin harmonizedSystemCode unitCost { amount currencyCode }
-            }
-            metafields(first: 10) { nodes { id legacyResourceId namespace key type value createdAt updatedAt } }
-          }
-        }
+        ${page(SELLING_PLAN_GROUPS, { directive: "@include(if: $sellingPlans)" })}
+        ${page(VARIANTS)}
         ${METAFIELDS}
       }
       pageInfo { hasNextPage endCursor }
     }
   }`;
 
-// shortcut: manual collection membership is capped at 200 products per collection.
+// A collection's products come from its sources (API 2026-10+): rule conditions, hand-picked products, sub-collections.
+// Each condition type has its own relation enum, so one name can't hold them all: a condition reads as
+// <inputField>: relation, <inputField>Values / <inputField>Value, <inputField>MatchType (productTag: TAGGED_WITH, ...),
+// which is also the input that recreates it.
+type Fragment = (k: string) => string;
+const strings: Fragment = (k) => `${k}: relation ${k}Values: values ${k}MatchType: matchType`;
+const categories: Fragment = (k) => `${k}: relation ${k}Values: values { category { id name fullName } includeDescendants } ${k}MatchType: matchType`;
+const amount: Fragment = (k) => `${k}: relation ${k}Value: value { amount currencyCode }`;
+const scalar: Fragment = (k) => `${k}: relation ${k}Value: value`;
+const definition = "definition { ownerType namespace key }";
+const conditionFragments = (side: "Inclusion" | "Exclusion", kinds: Record<string, Fragment>) =>
+  Object.entries(kinds)
+    .map(([kind, fields]) => `... on CollectionSource${side}Condition${kind} { ${fields(kind[0].toLowerCase() + kind.slice(1))} }`)
+    .join("\n");
+const INCLUSION_CONDITIONS = conditionFragments("Inclusion", {
+  ProductTag: strings,
+  ProductTitle: strings,
+  ProductType: strings,
+  ProductVendor: strings,
+  ProductStatus: strings,
+  ProductCategory: categories,
+  VariantTitle: strings,
+  VariantPrice: amount,
+  VariantCompareAtPrice: amount,
+  VariantInventory: scalar,
+  VariantWeight: (k) => `${k}: relation ${k}Value: value { value unit }`,
+  MetafieldBoolean: (k) => `${scalar(k)} ${definition}`,
+  MetafieldInt: (k) => `${scalar(k)} ${definition}`,
+  MetafieldDecimal: (k) => `${scalar(k)} ${definition}`,
+  MetafieldString: (k) => `${strings(k)} ${definition}`,
+  MetafieldStringList: (k) => `${strings(k)} ${definition}`,
+  MetafieldMetaobject: (k) => `${k}: relation ${k}Value: value { id type handle } ${definition}`,
+  MetafieldMetaobjectList: (k) => `${k}: relation ${k}Values: values { id type handle } ${k}MatchType: matchType ${definition}`,
+  MetafieldInteger: () => definition,
+  Unknown: strings,
+});
+const EXCLUSION_CONDITIONS = conditionFragments("Exclusion", {
+  ProductTag: strings,
+  ProductType: strings,
+  ProductVendor: strings,
+  ProductCategory: categories,
+  Collection: (k) => `${k}Values: values { id handle } ${k}MatchType: matchType`,
+  Unknown: strings,
+});
+
+const COLLECTION_PRODUCTS: NestedList = { name: "products", first: 200, selection: "id handle" };
+const INCLUSION_SELECTIONS: NestedList = { name: "selections", first: 200, selection: "product { id handle } variantIds" };
+const EXCLUSION_SELECTIONS: NestedList = { name: "selections", first: 200, selection: "createdAt product { id handle }" };
 const COLLECTIONS = `#graphql
   query CompareCollections($after: String) {
     collections(first: 20, after: $after) {
@@ -141,8 +299,24 @@ const COLLECTIONS = `#graphql
         id legacyResourceId createdAt updatedAt handle title descriptionHtml sortOrder templateSuffix
         seo { title description }
         image { id url altText }
-        ruleSet { appliedDisjunctively rules { column relation condition } }
-        products(first: 200) { nodes { id handle } }
+        sources {
+          __typename id createdAt title description
+          ... on CollectionConditionsSource {
+            targetType shareable
+            inclusion {
+              matchType
+              conditions { __typename id ${INCLUSION_CONDITIONS} }
+              ${page(INCLUSION_SELECTIONS)}
+            }
+            exclusion {
+              matchType
+              conditions { __typename id ${EXCLUSION_CONDITIONS} }
+              ${page(EXCLUSION_SELECTIONS)}
+            }
+          }
+          ... on CollectionSubCollectionsSource { collections { id handle } }
+        }
+        ${page(COLLECTION_PRODUCTS)}
         ${METAFIELDS}
       }
       pageInfo { hasNextPage endCursor }
@@ -201,7 +375,30 @@ const REDIRECTS = `#graphql
     }
   }`;
 
-// shortcut: discount item lists (products/variants/collections), markets and metafields are capped at 25 each, codes and rollouts at 10.
+const DISCOUNT_PRODUCTS: NestedList = { name: "products", first: 25, selection: "id handle" };
+const DISCOUNT_VARIANTS: NestedList = { name: "productVariants", first: 25, selection: "id sku title product { id handle }" };
+const DISCOUNT_COLLECTIONS: NestedList = { name: "collections", first: 25, selection: "id handle" };
+const MARKETS: NestedList = { name: "markets", first: 25, selection: "id handle" };
+const CODES: NestedList = { name: "codes", first: 10, selection: "id createdAt code" };
+// Staged rollouts (API 2026-10+).
+const ROLLOUTS: NestedList = {
+  name: "rollouts",
+  first: 10,
+  selection: "id createdAt updatedAt name status trafficAllocation schedule { activateAt concludeAt } treatments { id split }",
+};
+const ROLLOUTS_PAGE = page(ROLLOUTS, { directive: "@include(if: $rollouts)" });
+// 25, not 30 like other records: with rollouts the discount query sits close to the cost limit.
+const DISCOUNT_METAFIELDS: NestedList = { ...METAFIELD_LIST, first: 25 };
+const DISCOUNT_LISTS: ListPath[] = [
+  ...["customerGets", "customerBuys"].flatMap((side) =>
+    [DISCOUNT_PRODUCTS, DISCOUNT_VARIANTS, DISCOUNT_COLLECTIONS].map((list) => ({ path: `discount.${side}.items.${list.name}`, owner: "DiscountNode", list })),
+  ),
+  { path: "discount.context.markets", owner: "DiscountNode", list: MARKETS },
+  { path: "discount.codes", owner: "DiscountNode", list: CODES },
+  { path: "discount.rollouts", owner: "DiscountNode", list: ROLLOUTS },
+  ...on("DiscountNode", DISCOUNT_METAFIELDS),
+];
+
 // status is left out: Shopify derives it from startsAt/endsAt, so it would change with no edit.
 // Automatic discounts alias recurringCycleLimit: it's Int! there and Int on code discounts, and one response name can't have both.
 const DISCOUNTS = `#graphql
@@ -212,17 +409,14 @@ const DISCOUNTS = `#graphql
     ... on DiscountBuyerSelectionAll { all }
     ... on DiscountCustomerSegments { segments { id name query } }
     ... on DiscountCustomers { customers { __typename id } }
-    ... on DiscountMarkets { marketsCount markets(first: 25) { nodes { id handle } } }
+    ... on DiscountMarkets { marketsCount ${page(MARKETS)} }
   }
-  # Staged rollouts (API 2026-10+).
-  fragment CompareRollout on Rollout { id createdAt updatedAt name status trafficAllocation schedule { activateAt concludeAt } treatments { id split } }
+  # __typename: reading the next page of an item list goes through this union.
   fragment CompareItems on DiscountItems {
+    __typename
     ... on AllDiscountItems { allItems }
-    ... on DiscountProducts {
-      products(first: 25) { nodes { id handle } }
-      productVariants(first: 25) { nodes { id sku title product { id handle } } }
-    }
-    ... on DiscountCollections { collections(first: 25) { nodes { id handle } } }
+    ... on DiscountProducts { ${page(DISCOUNT_PRODUCTS)} ${page(DISCOUNT_VARIANTS)} }
+    ... on DiscountCollections { ${page(DISCOUNT_COLLECTIONS)} }
   }
   fragment CompareGets on DiscountCustomerGets {
     value {
@@ -267,15 +461,15 @@ const DISCOUNTS = `#graphql
       nodes {
         id createdAt
         # Custom metafields, and an app discount's function settings when its namespace is readable.
-        metafields(first: 25) { nodes { id legacyResourceId namespace key type value createdAt updatedAt } }
+        ${page(DISCOUNT_METAFIELDS)}
         discount {
           __typename
           ... on DiscountCodeBasic {
             createdAt updatedAt title tags startsAt endsAt usageLimit appliesOncePerCustomer recurringCycleLimit
             combinesWith { ...CompareCombines }
             context { ...CompareContext }
-            rollouts(first: 10) @include(if: $rollouts) { nodes { ...CompareRollout } }
-            codes(first: 10) { nodes { id createdAt code } }
+            ${ROLLOUTS_PAGE}
+            ${page(CODES)}
             codesCount { count }
             customerGets { ...CompareGets }
             minimumRequirement { ...CompareMinimum }
@@ -284,8 +478,8 @@ const DISCOUNTS = `#graphql
             createdAt updatedAt title tags startsAt endsAt usageLimit usesPerOrderLimit appliesOncePerCustomer
             combinesWith { ...CompareCombines }
             context { ...CompareContext }
-            rollouts(first: 10) @include(if: $rollouts) { nodes { ...CompareRollout } }
-            codes(first: 10) { nodes { id createdAt code } }
+            ${ROLLOUTS_PAGE}
+            ${page(CODES)}
             codesCount { count }
             customerBuys { ...CompareBuys }
             customerGets { ...CompareGets }
@@ -294,8 +488,8 @@ const DISCOUNTS = `#graphql
             createdAt updatedAt title tags startsAt endsAt usageLimit appliesOncePerCustomer recurringCycleLimit appliesOnOneTimePurchase appliesOnSubscription
             combinesWith { ...CompareCombines }
             context { ...CompareContext }
-            rollouts(first: 10) @include(if: $rollouts) { nodes { ...CompareRollout } }
-            codes(first: 10) { nodes { id createdAt code } }
+            ${ROLLOUTS_PAGE}
+            ${page(CODES)}
             codesCount { count }
             minimumRequirement { ...CompareMinimum }
             maximumShippingPrice { amount currencyCode }
@@ -306,8 +500,8 @@ const DISCOUNTS = `#graphql
             discountClasses
             combinesWith { ...CompareCombines }
             context { ...CompareContext }
-            rollouts(first: 10) @include(if: $rollouts) { nodes { ...CompareRollout } }
-            codes(first: 10) { nodes { id createdAt code } }
+            ${ROLLOUTS_PAGE}
+            ${page(CODES)}
             codesCount { count }
             appDiscountType { functionId title }
           }
@@ -315,7 +509,7 @@ const DISCOUNTS = `#graphql
             createdAt updatedAt title tags startsAt endsAt recurringCycleLimitAuto: recurringCycleLimit
             combinesWith { ...CompareCombines }
             context { ...CompareContext }
-            rollouts(first: 10) @include(if: $rollouts) { nodes { ...CompareRollout } }
+            ${ROLLOUTS_PAGE}
             customerGets { ...CompareGets }
             minimumRequirement { ...CompareMinimum }
           }
@@ -323,7 +517,7 @@ const DISCOUNTS = `#graphql
             createdAt updatedAt title tags startsAt endsAt usesPerOrderLimit
             combinesWith { ...CompareCombines }
             context { ...CompareContext }
-            rollouts(first: 10) @include(if: $rollouts) { nodes { ...CompareRollout } }
+            ${ROLLOUTS_PAGE}
             customerBuys { ...CompareBuys }
             customerGets { ...CompareGets }
           }
@@ -331,7 +525,7 @@ const DISCOUNTS = `#graphql
             createdAt updatedAt title tags startsAt endsAt recurringCycleLimitAuto: recurringCycleLimit appliesOnOneTimePurchase appliesOnSubscription
             combinesWith { ...CompareCombines }
             context { ...CompareContext }
-            rollouts(first: 10) @include(if: $rollouts) { nodes { ...CompareRollout } }
+            ${ROLLOUTS_PAGE}
             minimumRequirement { ...CompareMinimum }
             maximumShippingPrice { amount currencyCode }
             destinationSelection { ...CompareDestination }
@@ -340,7 +534,7 @@ const DISCOUNTS = `#graphql
             createdAt updatedAt title tags startsAt endsAt recurringCycleLimitAuto: recurringCycleLimit appliesOnOneTimePurchase appliesOnSubscription discountClasses
             combinesWith { ...CompareCombines }
             context { ...CompareContext }
-            rollouts(first: 10) @include(if: $rollouts) { nodes { ...CompareRollout } }
+            ${ROLLOUTS_PAGE}
             appDiscountType { functionId title }
           }
         }
@@ -349,67 +543,425 @@ const DISCOUNTS = `#graphql
     }
   }`;
 
+const SHOP_METAFIELD_LIST: NestedList = { ...METAFIELD_LIST, first: 250 };
 const SHOP_METAFIELDS = `#graphql
   query CompareShopMetafields {
-    shop { id createdAt updatedAt metafields(first: 250) { nodes { id legacyResourceId namespace key type value createdAt updatedAt } } }
+    shop { id createdAt updatedAt ${page(SHOP_METAFIELD_LIST)} }
   }`;
 
 // Orders and customers hold personal data (names, emails, phones, addresses), and the snapshot is committed to the repo.
-// They need read_orders / read_customers plus protected customer data access in the Partner Dashboard.
-const ADDRESS = `id createdAt firstName lastName company address1 address2 city province provinceCode zip country countryCodeV2 phone`;
-const MONEY = `shopMoney { amount currencyCode }`;
+// They need read_/write_orders and read_/write_customers plus protected customer data access in the Partner Dashboard.
+// Every non-deprecated field of Order, Customer and LineItem is read, and every field of what they hold (fulfillments,
+// refunds, returns, transactions, ...), except:
+// - fields that take a required argument (metafield, translations), and computed previews rather than data
+//   (suggestedRefund, suggestedReturnReasonDefinitions, suggestedFinancialOutcome, fulfillmentOrdersForMerge, locationsForMove);
+// - a link back to the order or customer being read;
+// - records other sections or parts of Shopify hold (products, customers, locations, staff, apps, companies, draft orders):
+//   identity only;
+// - records listed in full elsewhere in the same order (a refund's or return's transactions, a fulfillment's fulfillment
+//   orders): IDs only;
+// - customer.lifetimeDuration ("about 2 months"), which changes daily with no edit.
+// Fields some stores' installs can't read sit behind @include variables (ORDER_SCOPES), read once every store has the scope.
+const ADDRESS = `id createdAt firstName lastName name company address1 address2 city province provinceCode zip country countryCodeV2 phone
+  formatted formattedArea latitude longitude coordinatesValidated timeZone validationResultSummary`;
+const MONEY = `shopMoney { amount currencyCode } presentmentMoney { amount currencyCode }`;
+const MONEY_V2 = `amount currencyCode`;
+const TAX_LINE = `channelLiable priceSet { ${MONEY} } rate ratePercentage source title`;
+const STAFF = "staffMember @include(if: $users) { id name }";
+const APP = "app { id title }";
+const LOCATION = "location { id name }";
+const LINE_ITEM_REF = "lineItem { id name sku }";
+const DISCOUNT_APPLICATION = `__typename allocationMethod index targetSelection targetType
+  value { __typename ... on MoneyV2 { ${MONEY_V2} } ... on PricingPercentageValue { percentage } }
+  ... on DiscountCodeApplication { code }
+  ... on AutomaticDiscountApplication { title }
+  ... on ManualDiscountApplication { title description }
+  ... on ScriptDiscountApplication { title }`;
+const DISCOUNT_ALLOCATION = `allocatedAmountSet { ${MONEY} } discountApplication { ${DISCOUNT_APPLICATION} }`;
+const DUTY = `id countryCodeOfOrigin harmonizedSystemCode price { ${MONEY} } taxLines { ${TAX_LINE} }`;
+const SHIPPING_LINE = `id createdAt title code source carrierIdentifier custom deliveryCategory isRemoved phone shippingRateHandle
+  originalPriceSet { ${MONEY} } discountedPriceSet { ${MONEY} } currentDiscountedPriceSet { ${MONEY} }
+  discountAllocations { ${DISCOUNT_ALLOCATION} } taxLines { ${TAX_LINE} }`;
+const TRANSACTION = `id createdAt processedAt kind status gateway formattedGateway manualPaymentGateway accountNumber authorizationExpiresAt
+  errorCode paymentId receiptJson settlementCurrency settlementCurrencyRate test manuallyCapturable multiCapturable
+  amountSet { ${MONEY} } amountRoundingSet { ${MONEY} } maximumRefundableV2 { ${MONEY_V2} } totalUnsettledSet { ${MONEY} }
+  currencyExchangeAdjustment { id adjustment { ${MONEY_V2} } finalAmountSet { ${MONEY_V2} } originalAmountSet { ${MONEY_V2} } }
+  device { id } ${LOCATION} parentTransaction { id } paymentIcon { url } user @include(if: $users) { id name }
+  fees { id createdAt type rate rateName flatFeeName amount { ${MONEY_V2} } flatFee { ${MONEY_V2} } taxAmount { ${MONEY_V2} } }
+  paymentDetails {
+    __typename
+    ... on CardPaymentDetails { avsResultCode bin company cvvResultCode expirationMonth expirationYear name number paymentMethodName wallet }
+    ... on LocalPaymentMethodsPaymentDetails { paymentDescriptor paymentMethodName }
+    ... on ShopPayInstallmentsPaymentDetails { paymentMethodName }
+  }
+  shopifyPaymentsSet @include(if: $payments) {
+    extendedAuthorizationSet { extendedAuthorizationExpiresAt standardAuthorizationExpiresAt }
+    refundSet { acquirerReferenceNumber }
+  }`;
+const MARKETING_EVENT = `id type remoteId startedAt endedAt scheduledToEndAt manageUrl previewUrl description marketingChannelType
+  sourceAndMedium channelHandle utmCampaign utmMedium utmSource ${APP}`;
+const CUSTOMER_VISIT = `id occurredAt landingPage landingPageHtml referralCode referralInfoHtml referrerUrl source sourceDescription sourceType
+  utmParameters { campaign content medium source term } marketingEvent { ${MARKETING_EVENT} }`;
+const EVENT = `__typename id createdAt action message appTitle attributeToApp attributeToUser criticalAlert
+  ... on BasicEvent { additionalContent additionalData arguments hasAdditionalContent secondaryMessage subjectType basicAuthor: author }
+  ... on CommentEvent {
+    rawMessage edited canEdit canDelete author @include(if: $users) { id name }
+    attachments { id name fileExtension size url image { url } }
+    embed { __typename ... on Node { id } }
+  }`;
+const IDS = "id";
+
+const LINE_ITEM_FIELDS = `id createdAt name title sku quantity currentQuantity nonFulfillableQuantity refundableQuantity unfulfilledQuantity
+  variantTitle vendor requiresShipping restockable taxable isGiftCard merchantEditable
+  product { id handle } variant { id sku title product { id handle } }
+  image { id url altText width height }
+  customAttributes { key value }
+  discountAllocations { ${DISCOUNT_ALLOCATION} }
+  originalUnitPriceSet { ${MONEY} } originalTotalSet { ${MONEY} }
+  discountedUnitPriceSet { ${MONEY} } discountedTotalSet { ${MONEY} } discountedUnitPriceAfterAllDiscountsSet { ${MONEY} }
+  priceAfterAllDiscountsBeforeTaxesSet { ${MONEY} } totalDiscountSet { ${MONEY} }
+  unfulfilledDiscountedTotalSet { ${MONEY} } unfulfilledOriginalTotalSet { ${MONEY} }
+  duties { ${DUTY} }
+  taxLines { ${TAX_LINE} }
+  weight { value unit }
+  sellingPlan { name sellingPlanId }
+  lineItemGroup { id title quantity productId variantId variantSku customAttributes { key value } }
+  contract @include(if: $subscriptions) { id }
+  ${STAFF}`;
+const LINE_ITEMS: NestedList = { name: "lineItems", first: 10, selection: LINE_ITEM_FIELDS };
+const NON_FULFILLABLE_LINE_ITEMS: NestedList = { name: "nonFulfillableLineItems", first: 10, selection: "id name sku" };
+const SHIPPING_LINES: NestedList = { name: "shippingLines", first: 3, selection: SHIPPING_LINE };
+const DISCOUNT_APPLICATIONS: NestedList = { name: "discountApplications", first: 5, selection: DISCOUNT_APPLICATION };
+const ORDER_EVENTS: NestedList = { name: "events", first: 5, selection: EVENT };
+const LOCALIZED_FIELDS: NestedList = { name: "localizedFields", first: 5, selection: "countryCode key purpose title value" };
+const MOMENTS: NestedList = { name: "moments", first: 3, selection: `__typename occurredAt ... on CustomerVisit { ${CUSTOMER_VISIT} }` };
+const PAYMENT_SCHEDULES: NestedList = {
+  name: "paymentSchedules",
+  first: 3,
+  selection: `id createdAt completedAt due dueAt issuedAt balanceDue { ${MONEY_V2} } totalBalance { ${MONEY_V2} }`,
+};
+// shortcut: agreements aren't Nodes, so their sales can't be paged through node(id:): only the first 20 per agreement.
+const SALES: NestedList = {
+  name: "sales",
+  first: 20,
+  selection: `__typename id createdAt actionType lineType quantity
+    totalAmount { ${MONEY} } totalDiscountAmountAfterTaxes { ${MONEY} } totalDiscountAmountBeforeTaxes { ${MONEY} } totalTaxAmount { ${MONEY} }
+    taxes { id amount { ${MONEY} } taxLine { ${TAX_LINE} } }
+    ... on ProductSale { ${LINE_ITEM_REF} } ... on GiftCardSale { ${LINE_ITEM_REF} } ... on TipSale { ${LINE_ITEM_REF} }
+    ... on ShippingLineSale { shippingLine { id title code } }
+    ... on AdditionalFeeSale { additionalFee { id name } }
+    ... on DutySale { duty { id } }
+    ... on FeeSale { fee { id } }`,
+};
+const AGREEMENTS: NestedList = {
+  name: "agreements",
+  first: 3,
+  selection: `__typename id createdAt happenedAt reason ${APP} user @include(if: $users) { id name } ${page(SALES)}
+    ... on RefundAgreement { refund { id } } ... on ReturnAgreement { return { id name } }`,
+};
+const REQUESTED_EDIT_REMOVALS: NestedList = { name: "removals", first: 5, selection: `id createdAt quantity resolvedQuantity ${LINE_ITEM_REF}` };
+const REQUESTED_EDITS: NestedList = {
+  name: "requestedOrderEdits",
+  first: 2,
+  selection: `id createdAt updatedAt requestedAt requestDeclinedAt requestResolvedAt status lineItems { ${page(REQUESTED_EDIT_REMOVALS)} }`,
+};
+const FULFILLMENT_EVENTS: NestedList = {
+  name: "events",
+  first: 5,
+  selection: "id createdAt happenedAt estimatedDeliveryAt status message address1 city province zip country latitude longitude",
+};
+const FULFILLMENT_LINE_ITEMS: NestedList = {
+  name: "fulfillmentLineItems",
+  first: 10,
+  selection: `id createdAt quantity originalTotalSet { ${MONEY} } discountedTotalSet { ${MONEY} } ${LINE_ITEM_REF}`,
+};
+const FULFILLMENT_FIELDS = `id legacyResourceId createdAt updatedAt name status displayStatus deliveredAt estimatedDeliveryAt inTransitAt
+  requiresShipping totalQuantity trackingInfo { company number url } ${LOCATION}
+  originAddress { address1 address2 city countryCode provinceCode zip }
+  service { id handle serviceName type callbackUrl inventoryManagement trackingSupport requiresShippingMethod }
+  shippingLabel { id cancellable printed trackingInfo { company number url } shippingDocuments { documentType format printedAt url } }
+  ${page(FULFILLMENT_EVENTS)} ${page(FULFILLMENT_LINE_ITEMS)}`;
+const REFUND_LINE_ITEMS: NestedList = {
+  name: "refundLineItems",
+  first: 10,
+  selection: `id createdAt quantity restockType restocked ${LINE_ITEM_REF} ${LOCATION}
+    priceSet { ${MONEY} } subtotalSet { ${MONEY} } totalTaxSet { ${MONEY} }`,
+};
+const REFUND_SHIPPING_LINES: NestedList = {
+  name: "refundShippingLines",
+  first: 3,
+  selection: `id createdAt shippingLine { id title code } subtotalAmountSet { ${MONEY} } taxAmountSet { ${MONEY} }`,
+};
+const ORDER_ADJUSTMENTS: NestedList = { name: "orderAdjustments", first: 3, selection: `id createdAt reason amountSet { ${MONEY} } taxAmountSet { ${MONEY} }` };
+const REFUND_TRANSACTIONS: NestedList = { name: "transactions", first: 5, selection: IDS };
+const REFUND_FIELDS = `id legacyResourceId createdAt updatedAt processedAt note totalRefundedSet { ${MONEY} } ${STAFF}
+  return @include(if: $returns) { id name }
+  duties { amountSet { ${MONEY} } originalDuty { ${DUTY} } }
+  ${page(REFUND_LINE_ITEMS)} ${page(REFUND_SHIPPING_LINES)} ${page(ORDER_ADJUSTMENTS)} ${page(REFUND_TRANSACTIONS)}`;
+const FULFILLMENT_ORDER_LINE_ITEMS: NestedList = {
+  name: "lineItems",
+  first: 10,
+  selection: `id createdAt sku productTitle variantTitle vendor totalQuantity remainingQuantity requiresShipping inventoryItemId
+    image { url } weight { value unit } ${LINE_ITEM_REF} variant { id sku title product { id handle } }
+    shippingLine { id title code } warnings { title description }
+    financialSummaries {
+      quantity originalUnitPriceSet { ${MONEY} } approximateDiscountedUnitPriceSet { ${MONEY} }
+      discountAllocations { approximateAllocatedAmountPerItem { ${MONEY} } discountApplication { allocationMethod targetSelection targetType } }
+    }`,
+};
+const MERCHANT_REQUESTS: NestedList = { name: "merchantRequests", first: 3, selection: "id createdAt sentAt kind message requestOptions responseData" };
+const FULFILLMENT_ORDER_FULFILLMENTS: NestedList = { name: "fulfillments", first: 5, selection: "id name" };
+const FULFILLMENT_ORDERS: NestedList = {
+  name: "fulfillmentOrders",
+  first: 2,
+  selection: `id createdAt updatedAt status requestStatus fulfillAt fulfillBy orderName orderProcessedAt
+    assignedLocation { name address1 address2 city province zip countryCode phone ${LOCATION} }
+    deliveryMethod {
+      id methodType presentedName serviceCode sourceReference minDeliveryDateTime maxDeliveryDateTime
+      additionalInformation { instructions phone } brandedPromise { handle name }
+    }
+    destination { id firstName lastName company email phone address1 address2 city province zip countryCode ${LOCATION} }
+    fulfillmentHolds { id handle reason reasonNotes displayReason heldByRequestingApp heldByApp { id title } }
+    internationalDuties { incoterm }
+    remainingLineItemsWeight { value unit }
+    supportedActions { action externalUrl }
+    ${page(FULFILLMENT_ORDER_LINE_ITEMS)} ${page(MERCHANT_REQUESTS)} ${page(FULFILLMENT_ORDER_FULFILLMENTS)}`,
+};
+const RETURN_LINE_ITEMS: NestedList = {
+  name: "returnLineItems",
+  first: 10,
+  selection: `__typename id createdAt customerNote quantity processableQuantity processedQuantity refundableQuantity refundedQuantity
+    unprocessedQuantity returnReasonNote returnReasonDefinition { id handle name deleted }
+    ... on ReturnLineItem {
+      fulfillmentLineItem { id ${LINE_ITEM_REF} } restockingFee { id percentage amountSet { ${MONEY} } }
+      totalWeight { value unit } withCodeDiscountedTotalPriceSet { ${MONEY} }
+    }
+    ... on UnverifiedReturnLineItem { unitPrice { ${MONEY_V2} } }`,
+};
+const EXCHANGE_LINE_ITEMS: NestedList = {
+  name: "exchangeLineItems",
+  first: 5,
+  selection: `id createdAt title quantity processableQuantity processedQuantity unprocessedQuantity productId variantId variantSku variantTitle
+    lineItems { id name sku }`,
+};
+const REVERSE_FULFILLMENT_ORDER_LINE_ITEMS: NestedList = {
+  name: "lineItems",
+  first: 10,
+  selection: "id createdAt totalQuantity fulfillmentLineItem { id lineItem { id name sku } } dispositions { id type quantity location { id name } }",
+};
+const REVERSE_DELIVERIES: NestedList = { name: "reverseDeliveries", first: 2, selection: "id createdAt" };
+const REVERSE_FULFILLMENT_ORDERS: NestedList = {
+  name: "reverseFulfillmentOrders",
+  first: 2,
+  selection: `id createdAt status thirdPartyConfirmation { status } ${page(REVERSE_FULFILLMENT_ORDER_LINE_ITEMS)} ${page(REVERSE_DELIVERIES)}`,
+};
+const RETURN_REFUNDS: NestedList = { name: "refunds", first: 5, selection: IDS };
+const RETURN_TRANSACTIONS: NestedList = { name: "transactions", first: 5, selection: IDS };
+const RETURNS: NestedList = {
+  name: "returns",
+  first: 2,
+  selection: `id name status createdAt closedAt requestApprovedAt totalQuantity decline { reason note } ${STAFF}
+    returnShippingFees { id amountSet { ${MONEY} } finalizedTaxAmountSet { ${MONEY} } }
+    ${page(RETURN_LINE_ITEMS)} ${page(EXCHANGE_LINE_ITEMS)} ${page(REVERSE_FULFILLMENT_ORDERS)} ${page(RETURN_REFUNDS)} ${page(RETURN_TRANSACTIONS)}`,
+};
 
 // shortcut: without read_all_orders Shopify returns only the last 60 days of orders; request it when older orders matter.
-// shortcut: per order, only the first 50 line items, 10 shipping lines, fulfillments and refunds, 20 transactions and 30 metafields.
 const ORDERS = `#graphql
-  query CompareOrders($after: String) {
-    orders(first: 100, after: $after) {
+  query CompareOrders($after: String, $users: Boolean!, $payments: Boolean!, $subscriptions: Boolean!, $returns: Boolean!, $fulfillmentOrders: Boolean!, $paymentTerms: Boolean!, $mandates: Boolean!) {
+    orders(first: 1, after: $after) {
       nodes {
-        id legacyResourceId createdAt updatedAt name email phone note tags test confirmed processedAt closedAt cancelledAt cancelReason
-        displayFinancialStatus displayFulfillmentStatus currencyCode presentmentCurrencyCode
-        sourceName poNumber taxesIncluded taxExempt discountCodes
+        id legacyResourceId createdAt updatedAt processedAt closedAt cancelledAt cancelReason name number confirmationNumber
+        email phone note tags test confirmed closed edited fullyPaid unpaid capturable refundable restockable fulfillable
+        requiresShipping canMarkAsPaid canNotifyCustomer merchantEditable merchantEditableErrors estimatedTaxes dutiesIncluded
+        taxesIncluded taxExempt productNetwork hasTimelineComment billingAddressMatchesShippingAddress customerAcceptsMarketing
+        displayFinancialStatus displayFulfillmentStatus displayRequestedEditStatus returnStatus
+        currencyCode presentmentCurrencyCode customerLocale sourceName sourceIdentifier registeredSourceUrl statusPageUrl
+        cartToken checkoutToken clientIp poNumber discountCode discountCodes paymentGatewayNames
+        currentSubtotalLineItemsQuantity subtotalLineItemsQuantity currentTotalWeight totalWeight
         customer { id defaultEmailAddress { emailAddress } }
+        purchasingEntity {
+          __typename
+          ... on Customer { id defaultEmailAddress { emailAddress } }
+          ... on PurchasingCompany { company { id name } contact { id } location { id name } }
+        }
+        app { id name }
+        merchantOfRecordApp { id name }
+        attribution { displayName handle icon }
+        publication { id catalog { title } }
+        retailLocation { id name }
+        ${STAFF}
         shippingAddress { ${ADDRESS} }
         billingAddress { ${ADDRESS} }
+        displayAddress { ${ADDRESS} }
         customAttributes { key value }
-        subtotalPriceSet { ${MONEY} }
-        totalDiscountsSet { ${MONEY} }
-        totalShippingPriceSet { ${MONEY} }
-        totalTaxSet { ${MONEY} }
-        totalPriceSet { ${MONEY} }
-        totalRefundedSet { ${MONEY} }
-        currentTotalPriceSet { ${MONEY} }
-        taxLines { title rate priceSet { ${MONEY} } }
-        lineItems(first: 50) {
-          nodes {
-            id createdAt name sku quantity currentQuantity variantTitle vendor requiresShipping taxable
-            product { id handle }
-            originalUnitPriceSet { ${MONEY} }
-            discountedUnitPriceSet { ${MONEY} }
-            customAttributes { key value }
+        additionalFees { id name price { ${MONEY} } taxLines { ${TAX_LINE} } }
+        alerts { title content icon severity dismissibleHandle actions { title url primary show } }
+        cancellation { staffNote }
+        customerJourneySummary {
+          customerOrderIndex daysToConversion ready momentsCount { count precision }
+          firstVisit { ${CUSTOMER_VISIT} } lastVisit { ${CUSTOMER_VISIT} } ${page(MOMENTS)}
+        }
+        disputes { id initiatedAs status }
+        merchantBusinessEntity { id displayName companyName legalEntityId primary archived address { address1 address2 city province zip countryCode } }
+        paymentCollectionDetails {
+          additionalPaymentCollectionUrl
+          vaultedPaymentMethods @include(if: $mandates) {
+            id
+            paymentInstrument {
+              __typename
+              ... on VaultCreditCard { brand lastDigits expiryMonth expiryYear expired name }
+              ... on BankAccount { bankName accountType accountHolderType lastDigits }
+              ... on VaultPaypalBillingAgreement { name paypalAccountEmail inactive }
+            }
           }
         }
-        shippingLines(first: 10) { nodes { id createdAt title code source originalPriceSet { ${MONEY} } } }
-        fulfillments(first: 10) { id legacyResourceId createdAt updatedAt name status displayStatus trackingInfo { company number url } }
-        transactions(first: 20) { id createdAt kind status gateway processedAt amountSet { ${MONEY} } }
-        refunds(first: 10) { id legacyResourceId createdAt updatedAt processedAt note totalRefundedSet { ${MONEY} } }
+        paymentTerms @include(if: $paymentTerms) {
+          id due dueInDays overdue paymentTermsName paymentTermsType translatedName draftOrder { id name } ${page(PAYMENT_SCHEDULES)}
+        }
+        risk { recommendation assessments { riskLevel provider { id title } facts { description sentiment } } }
+        shopifyProtect { status eligibility { status } }
+        fulfillmentsCount { count precision }
+        transactionsCount { count precision }
+        subtotalPriceSet { ${MONEY} }
+        currentSubtotalPriceSet { ${MONEY} }
+        cartDiscountAmountSet { ${MONEY} }
+        currentCartDiscountAmountSet { ${MONEY} }
+        totalDiscountsSet { ${MONEY} }
+        currentTotalDiscountsSet { ${MONEY} }
+        totalShippingPriceSet { ${MONEY} }
+        currentShippingPriceSet { ${MONEY} }
+        totalTaxSet { ${MONEY} }
+        currentTotalTaxSet { ${MONEY} }
+        totalPriceSet { ${MONEY} }
+        currentTotalPriceSet { ${MONEY} }
+        originalTotalPriceSet { ${MONEY} }
+        originalTotalDutiesSet { ${MONEY} }
+        currentTotalDutiesSet { ${MONEY} }
+        originalTotalAdditionalFeesSet { ${MONEY} }
+        currentTotalAdditionalFeesSet { ${MONEY} }
+        totalRefundedSet { ${MONEY} }
+        totalRefundedShippingSet { ${MONEY} }
+        refundDiscrepancySet { ${MONEY} }
+        totalReceivedSet { ${MONEY} }
+        netPaymentSet { ${MONEY} }
+        totalOutstandingSet { ${MONEY} }
+        totalCapturableSet { ${MONEY} }
+        totalTipReceivedSet { ${MONEY} }
+        totalCashRoundingAdjustment { paymentSet { ${MONEY} } refundSet { ${MONEY} } }
+        taxLines { ${TAX_LINE} }
+        currentTaxLines { ${TAX_LINE} }
+        shippingLine { ${SHIPPING_LINE} }
+        ${page(LINE_ITEMS)}
+        ${page(NON_FULFILLABLE_LINE_ITEMS)}
+        ${page(SHIPPING_LINES)}
+        ${page(DISCOUNT_APPLICATIONS)}
+        ${page(ORDER_EVENTS)}
+        ${page(LOCALIZED_FIELDS)}
+        ${page(AGREEMENTS)}
+        ${page(REQUESTED_EDITS)}
+        ${page(FULFILLMENT_ORDERS, { directive: "@include(if: $fulfillmentOrders)" })}
+        ${page(RETURNS, { directive: "@include(if: $returns)" })}
+        fulfillments { ${FULFILLMENT_FIELDS} }
+        transactions { ${TRANSACTION} }
+        refunds { ${REFUND_FIELDS} }
         ${METAFIELDS}
       }
       pageInfo { hasNextPage endCursor }
     }
   }`;
+const ORDER_LISTS: ListPath[] = [
+  ...on("Order", LINE_ITEMS, NON_FULFILLABLE_LINE_ITEMS, SHIPPING_LINES, DISCOUNT_APPLICATIONS, ORDER_EVENTS, LOCALIZED_FIELDS, AGREEMENTS),
+  ...on("Order", REQUESTED_EDITS),
+  { path: "requestedOrderEdits[].lineItems.removals", owner: "RequestedOrderEdit", list: REQUESTED_EDIT_REMOVALS },
+  { path: "customerJourneySummary.moments", owner: "Order", list: MOMENTS },
+  { path: "paymentTerms.paymentSchedules", owner: "Order", list: PAYMENT_SCHEDULES },
+  ...on("Order", FULFILLMENT_ORDERS),
+  { path: "fulfillmentOrders[].lineItems", owner: "FulfillmentOrder", list: FULFILLMENT_ORDER_LINE_ITEMS },
+  { path: "fulfillmentOrders[].merchantRequests", owner: "FulfillmentOrder", list: MERCHANT_REQUESTS },
+  { path: "fulfillmentOrders[].fulfillments", owner: "FulfillmentOrder", list: FULFILLMENT_ORDER_FULFILLMENTS },
+  ...on("Order", RETURNS),
+  { path: "returns[].returnLineItems", owner: "Return", list: RETURN_LINE_ITEMS },
+  { path: "returns[].exchangeLineItems", owner: "Return", list: EXCHANGE_LINE_ITEMS },
+  { path: "returns[].reverseFulfillmentOrders", owner: "Return", list: REVERSE_FULFILLMENT_ORDERS },
+  { path: "returns[].reverseFulfillmentOrders[].lineItems", owner: "ReverseFulfillmentOrder", list: REVERSE_FULFILLMENT_ORDER_LINE_ITEMS },
+  { path: "returns[].reverseFulfillmentOrders[].reverseDeliveries", owner: "ReverseFulfillmentOrder", list: REVERSE_DELIVERIES },
+  { path: "returns[].refunds", owner: "Return", list: RETURN_REFUNDS },
+  { path: "returns[].transactions", owner: "Return", list: RETURN_TRANSACTIONS },
+  { path: "fulfillments[].events", owner: "Fulfillment", list: FULFILLMENT_EVENTS },
+  { path: "fulfillments[].fulfillmentLineItems", owner: "Fulfillment", list: FULFILLMENT_LINE_ITEMS },
+  { path: "refunds[].refundLineItems", owner: "Refund", list: REFUND_LINE_ITEMS },
+  { path: "refunds[].refundShippingLines", owner: "Refund", list: REFUND_SHIPPING_LINES },
+  { path: "refunds[].orderAdjustments", owner: "Refund", list: ORDER_ADJUSTMENTS },
+  { path: "refunds[].transactions", owner: "Refund", list: REFUND_TRANSACTIONS },
+  ...on("Order", METAFIELD_LIST),
+];
 
-// shortcut: per customer, only the first 20 addresses and 30 metafields.
+const ADDRESSES: NestedList = { name: "addressesV2", first: 10, selection: ADDRESS };
+const CUSTOMER_EVENTS: NestedList = { name: "events", first: 5, selection: EVENT };
+// The orders section holds the orders themselves.
+const CUSTOMER_ORDERS: NestedList = { name: "orders", first: 10, selection: "id name" };
+const CARD_BILLING_ADDRESS = "billingAddress { firstName lastName address1 city province provinceCode zip country countryCode }";
+const PAYMENT_METHODS: NestedList = {
+  name: "paymentMethods",
+  first: 5,
+  selection: `id createdAt revokedAt revokedReason
+    instrument {
+      __typename
+      ... on CustomerCreditCard {
+        brand name source maskedNumber firstDigits lastDigits virtualLastDigits expiryMonth expiryYear expiresSoon isRevocable ${CARD_BILLING_ADDRESS}
+      }
+      ... on CustomerShopPayAgreement { name maskedNumber lastDigits expiryMonth expiryYear expiresSoon inactive isRevocable ${CARD_BILLING_ADDRESS} }
+      ... on CustomerPaypalBillingAgreement { paypalAccountEmail inactive isRevocable }
+      ... on BankAccount { bankName accountType accountHolderType lastDigits }
+    }`,
+};
+// shortcut: a store credit transaction's origin (the order transaction or gift card behind it) isn't read.
+const STORE_CREDIT_TRANSACTIONS: NestedList = {
+  name: "transactions",
+  first: 10,
+  selection: `__typename createdAt event amount { ${MONEY_V2} } balanceAfterTransaction { ${MONEY_V2} }`,
+};
+const STORE_CREDIT_ACCOUNTS: NestedList = {
+  name: "storeCreditAccounts",
+  first: 3,
+  selection: `id createdAt balance { ${MONEY_V2} } ${page(STORE_CREDIT_TRANSACTIONS)}`,
+};
+const SUBSCRIPTION_CONTRACTS: NestedList = { name: "subscriptionContracts", first: 5, selection: "id status createdAt nextBillingDate" };
+const CONSENT = "state optInLevel collectedFrom updatedAt sourceLocation { id name }";
+// shortcut: per customer, the first 50 come per page; each extra page of a nested list is one more request.
 const CUSTOMERS = `#graphql
-  query CompareCustomers($after: String) {
-    customers(first: 250, after: $after) {
+  query CompareCustomers($after: String, $users: Boolean!, $paymentMethods: Boolean!, $storeCredit: Boolean!, $subscriptions: Boolean!, $merge: Boolean!, $customerEdit: Boolean!) {
+    customers(first: 50, after: $after) {
       nodes {
         id legacyResourceId createdAt updatedAt displayName firstName lastName note tags state verifiedEmail taxExempt taxExemptions locale
+        canDelete dataSaleOptOut multipassIdentifier productSubscriberStatus
         numberOfOrders amountSpent { amount currencyCode }
-        defaultEmailAddress { emailAddress marketingState marketingOptInLevel marketingUpdatedAt }
-        defaultPhoneNumber { phoneNumber marketingState marketingOptInLevel marketingUpdatedAt }
+        defaultEmailAddress {
+          emailAddress marketingState marketingOptInLevel marketingUpdatedAt openTrackingLevel validFormat
+          # These two need write_customers and the create_and_edit_customers permission.
+          marketingUnsubscribeUrl @include(if: $customerEdit) openTrackingUrl @include(if: $customerEdit)
+          sourceLocation { id name }
+        }
+        # marketingState, marketingOptInLevel and marketingUpdatedAt are deprecated here, but apply copies consent from them.
+        defaultPhoneNumber {
+          phoneNumber marketingState marketingOptInLevel marketingUpdatedAt
+          smsMarketingConsent { ${CONSENT} }
+          whatsAppMarketingConsent { ${CONSENT} }
+        }
         defaultAddress { ${ADDRESS} }
-        addressesV2(first: 20) { nodes { ${ADDRESS} } }
+        image { url }
+        lastOrder { id name }
+        identityProviderSubjects { id providerName subject }
+        companyContactProfiles { id isMainContact title company { id name } }
+        mergeable @include(if: $merge) { isMergeable reason errorFields mergeInProgress { jobId status resultingCustomerId } }
+        statistics { predictedSpendTier rfmGroup }
+        taxSettings { taxId }
+        ${page(ADDRESSES)}
+        ${page(CUSTOMER_EVENTS)}
+        ${page(CUSTOMER_ORDERS)}
+        ${page(PAYMENT_METHODS, { directive: "@include(if: $paymentMethods)" })}
+        ${page(STORE_CREDIT_ACCOUNTS, { directive: "@include(if: $storeCredit)" })}
+        ${page(SUBSCRIPTION_CONTRACTS, { directive: "@include(if: $subscriptions)" })}
         ${METAFIELDS}
       }
       pageInfo { hasNextPage endCursor }
@@ -418,6 +970,51 @@ const CUSTOMERS = `#graphql
 
 const byHandle = (n: Node) => n.handle;
 const allStoresHave = async (scope: string) => (await Promise.all(listStores().map((s) => hasScope(s, scope)))).every(Boolean);
+
+// Some fields need a scope or a plan the install may not have (staff, Shopify Payments details, returns, ...), and Shopify
+// refuses the whole query over one of them. Rather than guess scope names, ask each store for a sample: a field is read
+// once every store answers without ACCESS_DENIED. Rechecked every 10 minutes, like tokens, to notice newly granted access.
+const probes = new Map<string, { at: number; readable: Promise<boolean> }>();
+async function allStoresCanRead(probe: string): Promise<boolean> {
+  const answers = listStores().map((shop) => {
+    const key = `${shop} ${probe}`;
+    const cached = probes.get(key);
+    if (cached && Date.now() - cached.at < 600_000) return cached.readable;
+    const readable = gql(shop, probe, {}).then(
+      () => true,
+      (e) => {
+        if (String(e).includes("ACCESS_DENIED")) return false;
+        probes.set(key, { at: 0, readable }); // not an answer about access: ask again next time
+        throw e;
+      },
+    );
+    probes.set(key, { at: Date.now(), readable });
+    return readable;
+  });
+  return (await Promise.all(answers)).every(Boolean);
+}
+/** Variables for a query's @include gates: name → a sample query that touches the gated field. */
+const gates = (samples: Record<string, string>) => async () =>
+  Object.fromEntries(await Promise.all(Object.entries(samples).map(async ([name, sample]) => [name, await allStoresCanRead(sample)])));
+
+const ORDER_GATES = {
+  users: "{ orders(first: 10) { nodes { staffMember { id } } } }",
+  payments: "{ orders(first: 10) { nodes { transactions(first: 5) { shopifyPaymentsSet { refundSet { acquirerReferenceNumber } } } } } }",
+  subscriptions: "{ orders(first: 10) { nodes { lineItems(first: 5) { nodes { contract { id } } } } } }",
+  returns: "{ orders(first: 10) { nodes { returns(first: 1) { nodes { id } } } } }",
+  fulfillmentOrders: "{ orders(first: 10) { nodes { fulfillmentOrders(first: 1) { nodes { id } } } } }",
+  paymentTerms: "{ orders(first: 10) { nodes { paymentTerms { id } } } }",
+  mandates: "{ orders(first: 10) { nodes { paymentCollectionDetails { vaultedPaymentMethods { id } } } } }",
+};
+const CUSTOMER_GATES = {
+  users: ORDER_GATES.users,
+  paymentMethods: "{ customers(first: 10) { nodes { paymentMethods(first: 1) { nodes { id } } } } }",
+  // Accounts and their transactions are separate scopes: sample both.
+  storeCredit: "{ customers(first: 10) { nodes { storeCreditAccounts(first: 1) { nodes { id transactions(first: 1) { nodes { createdAt } } } } } } }",
+  subscriptions: "{ customers(first: 10) { nodes { subscriptionContracts(first: 1) { nodes { id } } } } }",
+  merge: "{ customers(first: 10) { nodes { mergeable { isMergeable } } } }",
+  customerEdit: "{ customers(first: 10) { nodes { defaultEmailAddress { marketingUnsubscribeUrl openTrackingUrl } } } }",
+};
 
 /**
  * Adds each level's item order as `itemOrder` (the keys flatten gives the items, e.g. "Shop#2"),
@@ -435,6 +1032,12 @@ export function withItemOrder(node: Node): Node {
   return { ...node, itemOrder, items: node.items.map(withItemOrder) };
 }
 
+/** Keys hand-picked products by handle; flatten would key them by position, so adding one would shift the rest. */
+export function withSelectionHandles(node: Node): Node {
+  const lift = (side: Node | null) => side && { ...side, selections: side.selections.nodes.map((s: Node) => ({ handle: s.product?.handle, ...s })) };
+  return { ...node, sources: node.sources.map((s: Node) => (s.inclusion ? { ...s, inclusion: lift(s.inclusion), exclusion: lift(s.exclusion) } : s)) };
+}
+
 export const RESOURCES: Resource[] = [
   {
     id: "products",
@@ -444,12 +1047,27 @@ export const RESOURCES: Resource[] = [
     query: PRODUCTS,
     root: "products",
     key: byHandle,
+    lists: PRODUCT_LISTS,
     // Like rollouts: read these only once every store has the scope, so both sides of a compare match.
     variables: async () => ({ publications: await allStoresHave("read_publications"), sellingPlans: await allStoresHave("read_purchase_options") }),
   },
-  { id: "collections", label: "Collections", matchedOn: "handle", scope: "read_products", query: COLLECTIONS, root: "collections", key: byHandle },
-  { id: "pages", label: "Pages", matchedOn: "handle", scope: "read_content", query: PAGES, root: "pages", key: byHandle },
-  { id: "blogs", label: "Blogs", matchedOn: "handle", scope: "read_content", query: BLOGS, root: "blogs", key: byHandle },
+  {
+    id: "collections",
+    label: "Collections",
+    matchedOn: "handle",
+    scope: "read_products",
+    query: COLLECTIONS,
+    root: "collections",
+    key: byHandle,
+    unwrap: withSelectionHandles,
+    lists: [
+      ...on("Collection", COLLECTION_PRODUCTS, METAFIELD_LIST),
+      { path: "sources[].inclusion.selections", owner: "CollectionConditionsSource", list: INCLUSION_SELECTIONS },
+      { path: "sources[].exclusion.selections", owner: "CollectionConditionsSource", list: EXCLUSION_SELECTIONS },
+    ],
+  },
+  { id: "pages", label: "Pages", matchedOn: "handle", scope: "read_content", query: PAGES, root: "pages", key: byHandle, lists: on("Page", METAFIELD_LIST) },
+  { id: "blogs", label: "Blogs", matchedOn: "handle", scope: "read_content", query: BLOGS, root: "blogs", key: byHandle, lists: on("Blog", METAFIELD_LIST) },
   {
     id: "articles",
     label: "Articles",
@@ -458,6 +1076,7 @@ export const RESOURCES: Resource[] = [
     query: ARTICLES,
     root: "articles",
     key: (n) => `${n.blog?.handle}/${n.handle}`,
+    lists: on("Article", METAFIELD_LIST),
   },
   {
     id: "menus",
@@ -479,11 +1098,22 @@ export const RESOURCES: Resource[] = [
     root: "discountNodes",
     key: (n) => n.discount?.codes?.nodes?.[0]?.code ?? n.discount?.title,
     unwrap: (n) => ({ ...n.discount, metafields: n.metafields }),
+    lists: DISCOUNT_LISTS,
     // Rollouts need read_rollouts; read them only once every store has it, so both sides of a compare match.
     variables: async () => ({ rollouts: await allStoresHave("read_rollouts") }),
   },
-  // Order names (#1001) and customer emails are per store: a record with the same key in two stores isn't the same order or person.
-  { id: "orders", label: "Orders", matchedOn: "order name", scope: "read_orders", query: ORDERS, root: "orders", key: (n) => n.name },
+  // Order names (#1001) are per store: the same name in two stores is a different order. Customers with the same email are treated as the same person.
+  {
+    id: "orders",
+    label: "Orders",
+    matchedOn: "order name",
+    scope: "read_orders",
+    query: ORDERS,
+    root: "orders",
+    key: (n) => n.name,
+    lists: ORDER_LISTS,
+    variables: gates(ORDER_GATES),
+  },
   {
     id: "customers",
     label: "Customers",
@@ -492,6 +1122,12 @@ export const RESOURCES: Resource[] = [
     query: CUSTOMERS,
     root: "customers",
     key: (n) => n.defaultEmailAddress?.emailAddress ?? n.defaultPhoneNumber?.phoneNumber ?? n.displayName,
+    lists: [
+      ...on("Customer", ADDRESSES, CUSTOMER_EVENTS, CUSTOMER_ORDERS, PAYMENT_METHODS, STORE_CREDIT_ACCOUNTS),
+      { path: "storeCreditAccounts[].transactions", owner: "StoreCreditAccount", list: STORE_CREDIT_TRANSACTIONS },
+      ...on("Customer", SUBSCRIPTION_CONTRACTS, METAFIELD_LIST),
+    ],
+    variables: gates(CUSTOMER_GATES),
   },
   {
     id: "shop-metafields",
@@ -500,11 +1136,14 @@ export const RESOURCES: Resource[] = [
     matchedOn: "the shop",
     key: () => "shop",
     load: async (shop) => [(await gql<{ shop: Node }>(shop, SHOP_METAFIELDS, {})).shop],
+    lists: on("Shop", SHOP_METAFIELD_LIST),
   },
 ];
 
 export async function fetchResource(shop: string, r: Resource): Promise<Entry[]> {
-  const nodes = r.load ? await r.load(shop) : await paginate<Node>(shop, r.query!, (await r.variables?.()) ?? {}, r.root!);
+  const variables = (await r.variables?.()) ?? {};
+  const nodes = r.load ? await r.load(shop) : await paginate<Node>(shop, r.query!, variables, r.root!);
+  for (const n of nodes) await completeLists(n, r.lists ?? [], (query, vars) => gql(shop, query, vars), variables);
   const raw = nodes.map((n) => {
     const value = r.unwrap ? r.unwrap(n) : n;
     return { key: r.key(n) || null, fields: flatten(value), all: flatten(value, "", {}, new Set()) };
