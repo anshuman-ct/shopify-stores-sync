@@ -430,6 +430,11 @@ export default function Compare() {
         }),
     };
   };
+  // Every record a PR can carry: added or changed, in sections apply supports (the same rule as pickFor).
+  const allPickable = data.results
+    .filter((r) => data.applicable.includes(r.id))
+    .flatMap((r) => [...r.diff.added, ...r.diff.modified].map((e) => `${r.id}\n${e.key}`));
+  const allPicked = allPickable.length > 0 && allPickable.every((id) => picked.has(id));
   const takeSnapshot = () => submit({ intent: "snapshot", from: data.from, to: data.to });
   const raisePr = () =>
     submit({
@@ -513,6 +518,9 @@ export default function Compare() {
                 {...(busy ? { loading: true } : {})}
               >
                 {`Raise PR with ${picked.size} record(s)`}
+              </s-button>
+              <s-button onClick={() => setPicked(allPicked ? new Set() : new Set(allPickable))} {...(allPickable.length ? {} : { disabled: true })}>
+                {allPicked ? "Untick all" : `Tick all ${allPickable.length} difference(s)`}
               </s-button>
               <s-button onClick={takeSnapshot} {...(busy ? { loading: true } : {})}>
                 {`Snapshot ${data.to.replace(/\.myshopify\.com$/, "")}`}
