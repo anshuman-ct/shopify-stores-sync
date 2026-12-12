@@ -170,14 +170,16 @@ const COMBINED_LISTING_CHILDREN: NestedList = { name: "combinedListingChildren",
 const EVENTS: NestedList = { name: "events", first: 10, selection: EVENT };
 // Publications: resourcePublicationsV2 returns app catalogs unless asked for another catalog type, so each type is its own list.
 const PUBLICATION = "isPublished publishDate publication { id catalog { __typename id title status } }";
-const RESOURCE_PUBLICATIONS: NestedList = { name: "resourcePublicationsV2", args: "onlyPublished: false", first: 5, selection: PUBLICATION };
+// The sales channel's name keys these lists (catalog titles carry a store-specific number, and collections' have none).
+const CHANNEL = "channels(first: 1) { nodes { name } }";
+const RESOURCE_PUBLICATIONS: NestedList = { name: "resourcePublicationsV2", args: "onlyPublished: false", first: 5, selection: `isPublished publishDate publication { id catalog { __typename id title status } ${CHANNEL} }` };
 const CATALOG_PUBLICATIONS: NestedList[] = [
   ["marketPublications", "MARKET"],
   ["companyLocationPublications", "COMPANY_LOCATION"],
   ["noCatalogPublications", "NONE"],
 ].map(([alias, type]) => ({ alias, name: "resourcePublicationsV2", args: `onlyPublished: false, catalogType: ${type}`, first: 5, selection: PUBLICATION }));
 const LEGACY_PUBLICATIONS: NestedList = { name: "resourcePublications", args: "onlyPublished: false", first: 5, selection: PUBLICATION };
-const UNPUBLISHED_PUBLICATIONS: NestedList = { name: "unpublishedPublications", first: 5, selection: "id catalog { __typename id title status }" };
+const UNPUBLISHED_PUBLICATIONS: NestedList = { name: "unpublishedPublications", first: 5, selection: `id catalog { __typename id title status } ${CHANNEL}` };
 const PUBLICATION_LISTS = [RESOURCE_PUBLICATIONS, ...CATALOG_PUBLICATIONS, LEGACY_PUBLICATIONS, UNPUBLISHED_PUBLICATIONS];
 const publications = () =>
   `availablePublicationsCount @include(if: $publications) { count precision }
@@ -371,7 +373,7 @@ const COLLECTION_PRODUCTS: NestedList = { name: "products", first: 200, selectio
 const INCLUSION_SELECTIONS: NestedList = { name: "selections", first: 200, selection: "product { id handle } variantIds" };
 const EXCLUSION_SELECTIONS: NestedList = { name: "selections", first: 200, selection: "createdAt product { id handle }" };
 const COLLECTIONS = `#graphql
-  query CompareCollections($after: String) {
+  query CompareCollections($after: String, $publications: Boolean!) {
     collections(first: 20, after: $after) {
       nodes {
         id legacyResourceId createdAt updatedAt handle title descriptionHtml sortOrder templateSuffix
@@ -395,6 +397,8 @@ const COLLECTIONS = `#graphql
           ... on CollectionSubCollectionsSource { collections { id handle } }
         }
         ${page(COLLECTION_PRODUCTS)}
+        ${page(RESOURCE_PUBLICATIONS, { directive: "@include(if: $publications)" })}
+        ${page(UNPUBLISHED_PUBLICATIONS, { directive: "@include(if: $publications)" })}
         ${METAFIELDS}
       }
       pageInfo { hasNextPage endCursor }
@@ -1140,8 +1144,9 @@ export const RESOURCES: Resource[] = [
     root: "collections",
     key: byHandle,
     unwrap: withSelectionHandles,
+    variables: async () => ({ publications: await allStoresHave("read_publications") }),
     lists: [
-      ...on("Collection", COLLECTION_PRODUCTS, METAFIELD_LIST),
+      ...on("Collection", COLLECTION_PRODUCTS, RESOURCE_PUBLICATIONS, UNPUBLISHED_PUBLICATIONS, METAFIELD_LIST),
       { path: "sources[].inclusion.selections", owner: "CollectionConditionsSource", list: INCLUSION_SELECTIONS },
       { path: "sources[].exclusion.selections", owner: "CollectionConditionsSource", list: EXCLUSION_SELECTIONS },
     ],

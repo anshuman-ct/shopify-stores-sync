@@ -13,7 +13,7 @@ embedded = true
 # inventory, shipping: read-only, for product stock levels and shipping profiles.
 # Fields needing scopes that Shopify must approve first (read_users, read_own_subscription_contracts, read_payment_mandate,
 # read_customer_payment_methods, fulfillment orders) are left out until approved; see TODO.md.
-scopes = "read_metaobjects,write_metaobjects,read_metaobject_definitions,write_metaobject_definitions,read_products,write_products,read_content,write_content,read_online_store_navigation,write_online_store_navigation,read_discounts,write_discounts,read_rollouts,read_orders,write_orders,read_customers,write_customers,read_payment_terms,read_returns,read_store_credit_accounts,read_store_credit_account_transactions,read_customer_merge,read_locations,read_inventory,read_shipping,read_files,read_publications,read_purchase_options"
+scopes = "read_metaobjects,write_metaobjects,read_metaobject_definitions,write_metaobject_definitions,read_products,write_products,read_content,write_content,read_online_store_navigation,write_online_store_navigation,read_discounts,write_discounts,read_rollouts,read_orders,write_orders,read_customers,write_customers,read_payment_terms,read_returns,read_store_credit_accounts,read_store_credit_account_transactions,read_customer_merge,read_locations,read_inventory,read_shipping,read_files,read_publications,write_publications,write_inventory,read_purchase_options"
 optional_scopes = [ ]
 use_legacy_install_flow = false
 

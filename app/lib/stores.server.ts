@@ -67,14 +67,24 @@ async function getAccess(shop: string) {
 
 export async function gql<T>(shop: string, query: string, variables: object): Promise<T> {
   for (let attempt = 1; ; attempt++) {
-    const res = await fetch(`https://${shop}/admin/api/${API_VERSION}/graphql.json`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Shopify-Access-Token": await getToken(shop),
-      },
-      body: JSON.stringify({ query, variables }),
-    });
+    let res: Response;
+    try {
+      res = await fetch(`https://${shop}/admin/api/${API_VERSION}/graphql.json`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Shopify-Access-Token": await getToken(shop),
+        },
+        body: JSON.stringify({ query, variables }),
+      });
+    } catch (e) {
+      // A dropped connection: retry a read. Never a mutation, which may have gone through (an order made twice).
+      if (attempt < 4 && !/^\s*mutation/.test(query)) {
+        await new Promise((r) => setTimeout(r, 1000 * attempt));
+        continue;
+      }
+      throw e;
+    }
     const json = await res.json();
     const bucket = json?.extensions?.cost?.throttleStatus?.maximumAvailable;
     if (bucket) buckets.set(shop, bucket);

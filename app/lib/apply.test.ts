@@ -84,11 +84,13 @@ test("discount values and minimums become their input shapes", () => {
 
 test("apply checks the product fields it writes, not the ones Shopify works out", () => {
   for (const k of ["title", "descriptionHtml", "category.fullName", "options[Color].optionValues[Red].name", "variants[Red].price", "variants[Red].inventoryItem.unitCost.amount", "variants[Red].selectedOptions[Color].value",
-    "media[0].alt", "media[0].image.url", "featuredMedia.image.url", "media[1].originUrl", "mediaCount.count"]) {
+    "media[0].alt", "media[0].image.url", "featuredMedia.image.url", "media[1].originUrl", "mediaCount.count",
+    "resourcePublicationsV2[Online Store].isPublished", "unpublishedPublications[Point of Sale].channels[Point of Sale].name",
+    "variants[Red].inventoryItem.inventoryLevels[Shop location].quantities[on_hand].quantity"]) {
     assert.ok(PRODUCT_WRITTEN.test(k), k);
   }
   for (const k of ["totalInventory", "priceRangeV2.minVariantPrice.amount", "media[0].image.width", "media[0].preview.image.url", "media[0].status", "options[Color].values", "options[Color].optionValues[Red].swatch.color",
-    "variants[Red].title", "variants[Red].inventoryQuantity", "variants[Red].inventoryItem.inventoryLevels[0].quantities[available].quantity", "marketPublications[0].isPublished"]) {
+    "variants[Red].title", "variants[Red].inventoryQuantity", "variants[Red].inventoryItem.inventoryLevels[Shop location].quantities[available].quantity", "marketPublications[0].isPublished", "resourcePublications[Online Store].isPublished"]) {
     assert.ok(!PRODUCT_WRITTEN.test(k), k);
   }
 });

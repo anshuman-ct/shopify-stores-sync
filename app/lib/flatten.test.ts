@@ -65,3 +65,19 @@ test("signed storage links read the same every time: a file label in fields, the
   assert.equal(unsigned({ url: signed("a1") }).url, "https://shopify-shop-assets.storage.googleapis.com/s/files/1/d/7dd1/files/gift_card.jpg");
   assert.equal(storeNeutral({ img: "https://cdn.shopify.com/s/files/1/x/a.png?v=1" }, new Map(), "x.myshopify.com").img, "file:a.png");
 });
+
+test("stock levels key by location and publications by sales channel, the same in every store", () => {
+  const product = {
+    resourcePublicationsV2: { nodes: [{ isPublished: true, publishDate: "2026-12-11T05:04:35Z", publication: { catalog: { title: "Channel Catalog 229558878279 for Online Store" }, channels: { nodes: [{ name: "Online Store" }] } } }] },
+    // Collections' publications have no catalog: the channel names them.
+    unpublishedPublications: { nodes: [{ catalog: null, channels: { nodes: [{ name: "Point of Sale" }] } }, { catalog: { title: "Channel Catalog 1 for ChatGPT" } }] },
+    inventoryLevels: { nodes: [{ location: { name: "My Custom Location" }, quantities: [{ name: "on_hand", quantity: 5 }] }] },
+  };
+  const fields = storeNeutral(flatten(product), new Map(), "x.myshopify.com");
+  assert.equal(fields["resourcePublicationsV2[Online Store].isPublished"], "true");
+  assert.equal(fields["resourcePublicationsV2[Online Store].publication.catalog.title"], "Online Store");
+  assert.equal(fields["unpublishedPublications[Point of Sale].channels[Point of Sale].name"], "Point of Sale");
+  assert.equal(fields["unpublishedPublications[ChatGPT].catalog.title"], "ChatGPT");
+  assert.equal(fields["inventoryLevels[My Custom Location].quantities[on_hand].quantity"], "5");
+  assert.ok(!Object.keys(fields).some((k) => k.endsWith("publishDate")), "publish dates are details");
+});

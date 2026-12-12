@@ -3,14 +3,23 @@
 // Pure, so it can be unit-tested.
 
 // Store-specific or noisy values that would make every store look different; snapshots keep them as details.
-const SKIPPED_KEYS = new Set(["id", "legacyResourceId", "createdAt", "updatedAt", "publishedAt"]);
+const SKIPPED_KEYS = new Set(["id", "legacyResourceId", "createdAt", "updatedAt", "publishedAt", "publishDate"]);
+
+// A sales channel's catalog is titled "Channel Catalog <store-specific number> for Online Store": the channel is the rest.
+const CATALOG_TITLE = /Channel Catalog \d+ for /g;
+export const channelName = (title: string) => title.replace(CATALOG_TITLE, "");
 
 /** Natural key of an element in a list, so list items pair up by identity, not position. */
-function elementKey(item: Record<string, unknown>, index: number): string {
+export function elementKey(item: Record<string, unknown>, index: number): string {
   if (typeof item.namespace === "string" && typeof item.key === "string") return `${item.namespace}.${item.key}`;
   for (const k of ["handle", "path", "code", "sku", "title", "name", "key"]) {
     if (typeof item[k] === "string" && item[k]) return item[k] as string;
   }
+  // Stock levels by their location, and publications by their sales channel: the same in every store, unlike positions.
+  type Channels = { channels?: { nodes?: { name?: unknown }[] } };
+  const o = item as { location?: { name?: unknown }; publication?: Channels & { catalog?: { title?: unknown } }; catalog?: { title?: unknown } } & Channels;
+  const nested = o.location?.name ?? o.publication?.channels?.nodes?.[0]?.name ?? o.channels?.nodes?.[0]?.name ?? o.publication?.catalog?.title ?? o.catalog?.title;
+  if (typeof nested === "string" && nested) return channelName(nested);
   return String(index);
 }
 
@@ -85,6 +94,7 @@ export function storeNeutral(
         ?.replace(GID, (gid) => labels.get(gid) ?? gid)
         .replace(CDN_URL, (url) => `file:${url.split("?")[0].split("/").pop()}`)
         .replace(ACCOUNT_URL, "https://shopify.com/{store}/")
+        .replace(CATALOG_TITLE, "")
         .replaceAll(shop, "{store}") ?? null,
     ]),
   );

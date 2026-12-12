@@ -2,9 +2,9 @@
 // if the store already matches, nothing is written; if it no longer looks like the
 // snapshot's before-state, the item is skipped instead of overwriting someone's
 // later edit. Then it's written and read back. Nothing is ever deleted.
-import { fetchDefinitions, fetchEntries, gql, listStores } from "./stores.server.ts";
+import { fetchDefinitions, fetchEntries, gql, hasScope, listStores } from "./stores.server.ts";
 import { definitionEntries } from "./definitions.ts";
-import { storeNeutral } from "./flatten.ts";
+import { elementKey, storeNeutral } from "./flatten.ts";
 import { RESOURCES, completeLists, fetchResource, page, type NestedList } from "./resources.server.ts";
 import { sameFields, type ChangeItem, type ChangeSet } from "./changeset.ts";
 import { HANDLE_FIELD, type Entry } from "./metaobject-diff.ts";
@@ -582,9 +582,15 @@ const collectionWriter: Writer = {
       : null;
     if (current && !target) throw new Error(`collection ${item.key} doesn't exist in ${shop}`);
 
+    let id = target?.id ?? null;
     if (!dryRun) {
       if (!target) {
-        await mutate(shop, `mutation($c: CollectionCreateInput!) { r: collectionCreate(collection: $c) { userErrors { field message } } }`, { c: { ...input, sources } });
+        const r = await mutate<{ collection: { id: string } | null }>(
+          shop,
+          `mutation($c: CollectionCreateInput!) { r: collectionCreate(collection: $c) { collection { id } userErrors { field message } } }`,
+          { c: { ...input, sources } },
+        );
+        id = r.collection?.id ?? null;
       } else {
         // Sources are part of the collection, like a menu's items: when they change, they're all replaced from the PR.
         // Products themselves are untouched; only which ones the collection shows changes.
@@ -596,9 +602,8 @@ const collectionWriter: Writer = {
         if (r.job) await waitForJob(shop, r.job.id);
       }
     }
-    // shortcut: publishing to sales channels isn't in the snapshot; a new collection starts unpublished.
-    const written = changed.filter((k) => !COLLECTION_DERIVED.test(k)).join(", ");
-    return target ? written : `${written} (created unpublished; publish it in admin)`;
+    const channels = await setChannels(shop, item, id, dryRun);
+    return [changed.filter((k) => !COLLECTION_DERIVED.test(k) && !CHANNEL_FIELD.test(k)).join(", "), ...channels].filter(Boolean).join(", ");
   },
 };
 
@@ -645,10 +650,130 @@ export function mailingAddress(f: Fields, p: string) {
 
 // What apply writes, and so what it checks: the rest of a product (counts, prices Shopify works out, stock, events,
 // publications, bundles, ...) is Shopify's, or not applied yet.
-// shortcut: variant images, swatches, uploaded videos and 3D models aren't applied, nor sales-channel publishing and
-// stock levels. Add them in admin.
+/** Throws unless the store has granted `scope`, naming it, so a missing approval reads as one. */
+async function needScope(shop: string, scope: string) {
+  if (!(await hasScope(shop, scope))) throw new Error(`${shop} hasn't approved ${scope}; approve the app's new access in its admin`);
+}
+
+const CHANNEL_FIELD = /^(resourcePublicationsV2|unpublishedPublications)\[/;
+
+type ChannelList = { nodes: { channels: { nodes: { name: string }[] } }[] };
+
+/**
+ * Publishes the record (product or collection `id`) to the sales channels the PR has it on, and unpublishes it from the
+ * ones it's off, when the PR changes them. Channels match by name (Online Store, Point of Sale, ...), and their IDs come
+ * from the record's own lists in the target, which name every channel it can be on.
+ */
+async function setChannels(shop: string, item: ChangeItem, id: string | null, dryRun: boolean): Promise<string[]> {
+  if (!changedFields(item).some((k) => CHANNEL_FIELD.test(k))) return [];
+  // A new record doesn't exist yet in a dry run: nothing to read its channels from.
+  if (!id) return dryRun ? ["sales channels"] : Promise.reject(new Error(`${item.key} has no ID in ${shop}`));
+  const f = item.after.fields;
+  // On a channel even when not live there (isPublished false): a draft is, and goes live when it's made active.
+  // shortcut: a publication scheduled for a later date is published now; snapshots keep the date only as a detail.
+  const [on, off] = [itemKeys(f, "resourcePublicationsV2"), itemKeys(f, "unpublishedPublications")];
+  const d = await gql<{ n: { on: { nodes: { publication: { id: string; channels: ChannelList["nodes"][0]["channels"] } }[] }; off: { nodes: { id: string; channels: ChannelList["nodes"][0]["channels"] }[] } } | null }>(
+    shop,
+    `query($id: ID!) { n: node(id: $id) { ... on Publishable {
+      on: resourcePublicationsV2(first: 50, onlyPublished: false) { nodes { publication { id channels(first: 1) { nodes { name } } } } }
+      off: unpublishedPublications(first: 50) { nodes { id channels(first: 1) { nodes { name } } } }
+    } } }`,
+    { id },
+  );
+  if (!d.n) throw new Error(`${item.key} doesn't exist in ${shop}`);
+  const current = new Map<string, { id: string; live: boolean }>();
+  for (const n of d.n.on.nodes) current.set(n.publication.channels.nodes[0]?.name ?? n.publication.id, { id: n.publication.id, live: true });
+  for (const n of d.n.off.nodes) current.set(n.channels.nodes[0]?.name ?? n.id, { id: n.id, live: false });
+  const pick = (names: string[], live: boolean) =>
+    names.map((c) => {
+      const p = current.get(c);
+      if (!p) throw new Error(`sales channel ${c} isn't set up in ${shop}; add it, then apply again`);
+      return p;
+    }).filter((p) => p.live !== live).map((p) => ({ publicationId: p.id }));
+  const [publish, unpublish] = [pick(on, true), pick(off, false)];
+  if (!dryRun && (publish.length || unpublish.length)) {
+    await needScope(shop, "write_publications");
+    const run = (m: string, input: { publicationId: string }[]) =>
+      input.length && mutate(shop, `mutation($id: ID!, $input: [PublicationInput!]!) { r: ${m}(id: $id, input: $input) { userErrors { field message } } }`, { id, input });
+    await run("publishablePublish", publish);
+    await run("publishableUnpublish", unpublish);
+  }
+  return ["sales channels"];
+}
+
+const LEVEL = /^variants\[(.+?)\]\.inventoryItem\.inventoryLevels\[(.+?)\]\.quantities\[on_hand\]\.quantity$/;
+/** A stock level of a variant that doesn't track stock: Shopify keeps it, apply doesn't set it. */
+const untrackedLevel = (field: string, item: ChangeItem) => {
+  const m = /^variants\[(.+?)\]\.inventoryItem\.inventoryLevels\[/.exec(field);
+  return !!m && item.after.fields[`variants[${m[1]}].inventoryItem.tracked`] !== "true";
+};
+
+type TargetStock = {
+  p: { variants: { nodes: { sku: string | null; title: string; inventoryItem: { id: string; inventoryLevels: { nodes: { location: { id: string }; quantities: { quantity: number }[] }[] } } }[] } } | null;
+  l: { nodes: { id: string; name: string }[] };
+};
+
+/**
+ * Sets each tracked variant's on-hand stock at the target location with the same name, when the PR changes it.
+ * Compare-and-set, so stock that moved in the target meanwhile isn't overwritten. A location the target doesn't have
+ * is reported after the rest is set.
+ */
+async function setStock(shop: string, item: ChangeItem, dryRun: boolean): Promise<string[]> {
+  if (!changedFields(item).some((k) => /\.inventoryItem\.(inventoryLevels\[|tracked$)/.test(k))) return [];
+  const f = item.after.fields;
+  const wanted = Object.keys(f)
+    .map((k) => LEVEL.exec(k))
+    .filter((m): m is RegExpExecArray => !!m && f[`variants[${m[1]}].inventoryItem.tracked`] === "true")
+    .map(([k, variant, level]) => ({ variant, location: f[`variants[${variant}].inventoryItem.inventoryLevels[${level}].location.name`] ?? level, onHand: Number(f[k]) }));
+  if (!wanted.length) return [];
+  const d = await gql<TargetStock>(
+    shop,
+    `query($h: String!) {
+      p: productByIdentifier(identifier: {handle: $h}) { variants(first: 250) { nodes { sku title inventoryItem { id
+        inventoryLevels(first: 50) { nodes { location { id } quantities(names: ["on_hand"]) { quantity } } }
+      } } } }
+      l: locations(first: 250) { nodes { id name } }
+    }`,
+    { h: item.key },
+  );
+  // A new product doesn't exist yet in a dry run.
+  if (!d.p) return dryRun ? ["stock levels"] : Promise.reject(new Error(`product ${item.key} doesn't exist in ${shop}`));
+  const missing = new Set<string>();
+  const sets: { inventoryItemId: string; locationId: string; quantity: number; changeFromQuantity: number }[] = [];
+  const activations: { inventoryItemId: string; locationId: string; onHand: number }[] = [];
+  for (const w of wanted) {
+    const variant = d.p.variants.nodes.find((v) => elementKey(v, -1) === w.variant);
+    const location = d.l.nodes.find((l) => l.name === w.location);
+    if (!variant) throw new Error(`variant ${w.variant} of ${item.key} doesn't exist in ${shop}`);
+    if (!location) {
+      missing.add(w.location);
+      continue;
+    }
+    const level = variant.inventoryItem.inventoryLevels.nodes.find((l) => l.location.id === location.id);
+    const now = level?.quantities[0]?.quantity;
+    if (!level) activations.push({ inventoryItemId: variant.inventoryItem.id, locationId: location.id, onHand: w.onHand });
+    else if (now !== w.onHand) sets.push({ inventoryItemId: variant.inventoryItem.id, locationId: location.id, quantity: w.onHand, changeFromQuantity: now ?? 0 });
+  }
+  if (!dryRun && (sets.length || activations.length)) {
+    await needScope(shop, "write_inventory");
+    for (const a of activations) {
+      await mutate(shop, `mutation($i: ID!, $l: ID!, $q: Int) { r: inventoryActivate(inventoryItemId: $i, locationId: $l, onHand: $q) { userErrors { field message } } }`, { i: a.inventoryItemId, l: a.locationId, q: a.onHand });
+    }
+    if (sets.length) {
+      await mutate(shop, `mutation($input: InventorySetQuantitiesInput!) { r: inventorySetQuantities(input: $input) { userErrors { field message } } }`, {
+        input: { name: "on_hand", reason: "correction", quantities: sets },
+      });
+    }
+  }
+  if (missing.size) throw new Error(`stock not set at ${[...missing].join(", ")}: no location by that name in ${shop}; add it, then apply again`);
+  return ["stock levels"];
+}
+
+// shortcut: variant images, swatches, uploaded videos and 3D models aren't applied. Add them in admin.
 export const PRODUCT_WRITTEN = new RegExp(
   [
+    "^(resourcePublicationsV2|unpublishedPublications)\\[.+?\\]\\.(isPublished|(publication\\.)?channels\\[.+?\\]\\.name)$",
+    "^variants\\[.+?\\]\\.inventoryItem\\.inventoryLevels\\[.+?\\]\\.(location\\.name|quantities\\[on_hand\\]\\.quantity)$",
     "^(media\\[.+?\\]|featuredMedia)\\.(alt|mediaContentType|image\\.url|originUrl)$|^mediaCount\\.count$",
     "^(title|handle|descriptionHtml|vendor|productType|status|tags|templateSuffix|isGiftCard|giftCardTemplateSuffix|requiresSellingPlan)$",
     "^(category\\.(name|fullName)|seo\\.(title|description))$",
@@ -846,23 +971,25 @@ async function productInput(shop: string, item: ChangeItem, target: TargetProduc
 
 const productWriter: Writer = {
   load: (shop, item) => loadSection(shop, item.section),
-  derived: (field) => !PRODUCT_WRITTEN.test(field),
+  derived: (field, item) => !PRODUCT_WRITTEN.test(field) || untrackedLevel(field, item),
   async write(shop, item, current, dryRun) {
     const target = current ? await targetProduct(shop, item.key) : null;
     if (current && !target) throw new Error(`product ${item.key} doesn't exist in ${shop}`);
     const input = await productInput(shop, item, target);
+    let id = target?.id ?? null;
     if (!dryRun) {
-      await mutate(
+      const r = await mutate<{ product: { id: string } | null }>(
         shop,
         `mutation($input: ProductSetInput!, $identifier: ProductSetIdentifiers) {
-          r: productSet(input: $input, identifier: $identifier, synchronous: true) { userErrors { field message } }
+          r: productSet(input: $input, identifier: $identifier, synchronous: true) { product { id } userErrors { field message } }
         }`,
         { input, identifier: target ? { id: target.id } : null },
       );
+      id = r.product?.id ?? id;
       if (input.files?.length) await waitForMedia(shop, item.key);
     }
-    const written = changedFields(item).filter((k) => PRODUCT_WRITTEN.test(k)).join(", ");
-    return target ? written : `${written} (created without stock or sales channels; add them in admin)`;
+    const extra = [...(await setStock(shop, item, dryRun)), ...(await setChannels(shop, item, id, dryRun))];
+    return [changedFields(item).filter((k) => PRODUCT_WRITTEN.test(k) && !CHANNEL_FIELD.test(k) && !LEVEL.test(k)).join(", "), ...extra].filter(Boolean).join(", ");
   },
 };
 
