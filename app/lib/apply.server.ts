@@ -756,11 +756,13 @@ async function setStock(shop: string, item: ChangeItem, dryRun: boolean): Promis
   }
   if (!dryRun && (sets.length || activations.length)) {
     await needScope(shop, "write_inventory");
+    // Shopify requires an idempotency key on inventory mutations since 2026-04; a fresh key per call, since mutations are never retried.
     for (const a of activations) {
-      await mutate(shop, `mutation($i: ID!, $l: ID!, $q: Int) { r: inventoryActivate(inventoryItemId: $i, locationId: $l, onHand: $q) { userErrors { field message } } }`, { i: a.inventoryItemId, l: a.locationId, q: a.onHand });
+      await mutate(shop, `mutation($i: ID!, $l: ID!, $q: Int, $k: String!) { r: inventoryActivate(inventoryItemId: $i, locationId: $l, onHand: $q) @idempotent(key: $k) { userErrors { field message } } }`, { i: a.inventoryItemId, l: a.locationId, q: a.onHand, k: crypto.randomUUID() });
     }
     if (sets.length) {
-      await mutate(shop, `mutation($input: InventorySetQuantitiesInput!) { r: inventorySetQuantities(input: $input) { userErrors { field message } } }`, {
+      await mutate(shop, `mutation($input: InventorySetQuantitiesInput!, $k: String!) { r: inventorySetQuantities(input: $input) @idempotent(key: $k) { userErrors { field message } } }`, {
+        k: crypto.randomUUID(),
         input: { name: "on_hand", reason: "correction", quantities: sets },
       });
     }
